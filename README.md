@@ -56,6 +56,24 @@ and `applyFlyControls` for the desktop camera. `src/main.js` uses both. Splats a
 faint overlapping splats look slightly hazier than in the standalone viewer, which blends in display
 colour space.
 
+`Tileset` streams a 3D Tiles tileset (glTF content, meshopt allowed) next to the splats. It needs
+`3d-tiles-renderer` 0.5 installed in your app. Tilesets are Z up, so `Tileset` turns them Y up; place
+it like any three.js object. Call `update(camera)` each frame before rendering, with the XR camera in
+VR. Its `errorTarget` (pixels) sets how fine the tiles load, and `hitTest(ray)` finds the ground:
+
+```js
+import { Tileset } from '@splnlss/dust-n-divide-viewer/three/Tileset.js';
+
+const ground = await new Tileset(renderer).load('https://…/tileset.json');
+scene.add(ground);
+renderer.setAnimationLoop(() => {
+    ground.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera);
+    renderer.render(scene, camera);
+});
+```
+
+Tiles use lit glTF materials, so the scene needs lights.
+
 Supported scenes:
 
 - `lod-meta.json`: streamed SOG

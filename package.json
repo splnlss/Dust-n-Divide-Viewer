@@ -22,14 +22,19 @@
         "smoke": "node scripts/smoke.mjs"
     },
     "peerDependencies": {
-        "three": "~0.187.0"
+        "three": "~0.187.0",
+        "3d-tiles-renderer": "^0.5.4"
     },
     "peerDependenciesMeta": {
         "three": {
             "optional": true
+        },
+        "3d-tiles-renderer": {
+            "optional": true
         }
     },
     "devDependencies": {
+        "3d-tiles-renderer": "0.5.4",
         "@vitejs/plugin-basic-ssl": "^2.3.0",
         "puppeteer-core": "^24.0.0",
         "three": "0.187.0",
