@@ -3,7 +3,7 @@ import { fetchJson, loadSogBundle, loadSogChunk, unlog } from './sog.js';
 import { PLY_BATCH, readBody } from './ply.js';
 const FileState = { Idle: 0, Loading: 1, Fetched: 2, Loaded: 3 };
 
-export const defaultSceneOptions = { budget: 2_000_000, lodBase: 5, lodMult: 3, gazePenalty: 3, maxConcurrent: 3 };
+export const defaultSceneOptions = { budget: 2_000_000, lodBase: 5, lodMult: 3, gazePenalty: 3, maxConcurrent: 3, finestLod: 0 };
 export class SplatScene {
     renderer;
     options;
@@ -52,6 +52,15 @@ export class SplatScene {
     }
     get fileCount() {
         return this.files.length;
+    }
+    get pinnedFiles() {
+        return [...this.files.filter((f) => f.pinned), ...(this.envFile ? [this.envFile] : [])];
+    }
+    get pinnedLoaded() {
+        return this.pinnedFiles.every((f) => f.state === FileState.Loaded);
+    }
+    get pinnedRanges() {
+        return this.files.filter((f) => f.pinned && f.state === FileState.Loaded).map((f) => ({ base: f.base, count: f.count }));
     }
     static async load(url, renderer, options = {}) {
         const scene = new SplatScene(renderer, { ...defaultSceneOptions, ...options });
@@ -266,13 +275,14 @@ export class SplatScene {
         return -1;
     }
     countAtScale(scale, assign) {
-        const { lodBase, lodMult } = this.options;
+        const { lodBase, lodMult, finestLod } = this.options;
         const L = this.levels;
         const invLog = 1 / Math.log(lodMult);
+        const finest = Math.min(L - 1, finestLod);
         let total = 0;
         for (let i = 0; i < this.numLeaves; i++) {
             const d = this.dEff[i] * scale;
-            let level = d < lodBase ? 0 : Math.min(L - 1, Math.floor(Math.log(d / lodBase) * invLog) + 1);
+            let level = Math.max(finest, d < lodBase ? 0 : Math.min(L - 1, Math.floor(Math.log(d / lodBase) * invLog) + 1));
             level = this.existingLevel(i, level);
             if (level >= 0) total += this.leafCount[i * L + level];
             if (assign) this.desired[i] = level;

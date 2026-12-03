@@ -1,0 +1,283 @@
+import { Matrix4, Sprite, SpriteNodeMaterial } from 'three/webgpu';
+import { Fn, If, atan, clamp, dot, float, floatBitsToUint, fract, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { crumbleHeights, crumbleMove, crumblePiece, crumbleTimes } from './crumble.js';
+import { CAPTURE_PX } from './surfaceCapture.js';
+
+const MIN_GRAIN_M = 0.06;
+const GRAIN_RANGE = 12;
+const PUFF_SHARE = 0.15;
+const SPAWN_STEP_S = 0.05;
+const LANDING_CANDIDATES = 6;
+const MIN_TARGET_ALPHA = 0.25;
+const TAU = Math.PI * 2;
+const FALL_LINEAR = 0.45;
+const DRIFT_FROM = 0.1;
+const PUFF_STRIDE = 60;
+const PUFF_MIN_M = 3;
+const PUFF_MAX_M = 10;
+const PUFF_GROW_S = 3;
+const PUFF_SPREAD_MPS = 1.2;
+const PUFF_OPACITY = 0.1;
+const PUFF_LIGHT = [0.78, 0.58, 0.4];
+
+export const landingTime = Fn(([p, origin, radius, height, startS, endS]) => {
+    const d = p.sub(origin);
+    const r = length(vec2(d.x, d.z));
+    const turn = atan(d.z, d.x);
+    const order = clamp(
+        r
+            .div(radius)
+            .mul(0.6)
+            .add(clamp(d.y.div(height), 0, 1).mul(0.4))
+            .add(fract(turn.div(TAU).add(r.div(radius).mul(2))).mul(0.06)),
+        0,
+        1,
+    );
+    return mix(startS, endS, order);
+});
+
+export class CrumbleDust extends Sprite {
+    #renderer;
+    #fx;
+    #capture;
+    #sites;
+    #dt = uniform(0);
+    #life = uniform(4);
+    #invScale = uniform(1);
+    #gatherStart = uniform(0);
+    #gatherEnd = uniform(1);
+    #minFlight = uniform(1);
+    #init;
+    #assign = [];
+    #step;
+    #cloud = null;
+
+    constructor(renderer, crumble, capture, { count = 100000, sites = [] } = {}) {
+        super(new SpriteNodeMaterial());
+        this.#renderer = renderer;
+        this.#fx = crumble;
+        this.#capture = capture;
+        this.#sites = sites.map((site) => ({ ...site, originNode: uniform(site.origin.clone()), modelNode: uniform(new Matrix4().copy(site.source.matrixWorld)) }));
+        this.sites = sites;
+        this.count = count;
+        this.frustumCulled = false;
+        this.visible = false;
+        this.#build(count);
+    }
+
+    set lifeS(seconds) {
+        this.#life.value = seconds;
+    }
+
+    start({ startS, endS, minFlightS }) {
+        this.#gatherStart.value = startS;
+        this.#gatherEnd.value = endS;
+        this.#minFlight.value = minFlightS;
+        for (const site of this.#sites) {
+            site.originNode.value.copy(site.origin);
+            site.modelNode.value.copy(site.source.matrixWorld);
+        }
+        this.#renderer.compute(this.#init);
+        for (const assign of this.#assign) this.#renderer.compute(assign);
+        this.visible = true;
+    }
+
+    stop() {
+        this.visible = false;
+    }
+
+    step(dtS) {
+        if (!this.visible) return;
+        this.#dt.value = dtS;
+        this.#invScale.value = 1 / this.matrixWorld.getMaxScaleOnAxis();
+        this.#renderer.compute(this.#step);
+    }
+
+    dispose() {
+        this.material.dispose();
+        this.#cloud?.material.dispose();
+    }
+
+    #build(count) {
+        const fx = this.#fx;
+        const rest = instancedArray(count, 'vec4');
+        const paint = instancedArray(count, 'vec4');
+        const pos = instancedArray(count, 'vec4');
+        const vel = instancedArray(count, 'vec4');
+        const targets = instancedArray(count, 'vec4');
+        const targetPaint = instancedArray(count, 'vec4');
+        const capture = this.#capture;
+        const colorTexture = capture.colorTexture;
+        const grainSeed = (k) => hash(float(instanceIndex).mul(13).add(k));
+        const sites = this.#sites;
+
+        this.#init = Fn(() => {
+            const texel = ivec2(grainSeed(1).mul(CAPTURE_PX).floor(), grainSeed(2).mul(CAPTURE_PX).floor());
+            const surface = capture.surfaceAtTexel(texel);
+            const color = textureLoad(colorTexture, texel);
+            const size = pow(GRAIN_RANGE, pow(grainSeed(3), 5)).mul(MIN_GRAIN_M);
+            const { c0, c1, c2 } = crumblePiece(surface.xz);
+            const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
+            const puff = grainSeed(4).lessThan(PUFF_SHARE);
+            const spawnS = select(puff, times.x.add(grainSeed(5).mul(0.3)), times.w.add(grainSeed(5).mul(fx.durationS).mul(0.05)));
+            rest.element(instanceIndex).assign(vec4(surface.xyz, select(surface.w.greaterThan(0.5), spawnS, 1e9)));
+            paint.element(instanceIndex).assign(vec4(color.rgb, size));
+            pos.element(instanceIndex).assign(vec4(surface.xyz, -1));
+            vel.element(instanceIndex).assign(vec4(0));
+            targets.element(instanceIndex).assign(vec4(0, 0, 0, 1e9));
+            targetPaint.element(instanceIndex).assign(vec4(0, 0, 0, -1));
+        })().compute(count);
+
+        this.#assign = sites.map((site, k) => {
+            const ranges = site.source.ranges;
+            let total = 0;
+            const starts = ranges.map((range) => {
+                const start = total;
+                total += range.count;
+                return start;
+            });
+            return Fn(() => {
+                const siteOfGrain = hash(float(instanceIndex).mul(7).add(3)).mul(sites.length).floor();
+                If(siteOfGrain.equal(k).and(rest.element(instanceIndex).w.lessThan(1e8)), () => {
+                    const needS = rest.element(instanceIndex).w.add(this.#minFlight);
+                    const soonest = vec4(0, 0, 0, 1e9).toVar();
+                    const soonestColor = vec4(0).toVar();
+                    const latest = vec4(0, 0, 0, -1).toVar();
+                    const latestColor = vec4(0).toVar();
+                    for (let c = 0; c < LANDING_CANDIDATES; c++) {
+                        const u = hash(
+                            float(instanceIndex)
+                                .mul(31)
+                                .add(c * 17 + k * 101 + 5),
+                        ).mul(total);
+                        let id = uint(ranges.at(-1).base).add(
+                            uint(
+                                u
+                                    .sub(starts.at(-1))
+                                    .max(0)
+                                    .min(ranges.at(-1).count - 1),
+                            ),
+                        );
+                        for (let j = ranges.length - 2; j >= 0; j--) id = select(u.lessThan(starts[j + 1]), uint(ranges[j].base).add(uint(u.sub(starts[j]).max(0))), id);
+                        const splat = site.source.splatA.element(id);
+                        const world = site.modelNode.mul(vec4(splat.xyz, 1)).xyz;
+                        const color = unpackUnorm4x8(floatBitsToUint(splat.w));
+                        const near = length(world.xz.sub(site.originNode.xz)).lessThan(site.radius * 0.95);
+                        const valid = color.a.greaterThan(MIN_TARGET_ALPHA).and(near);
+                        const landS = landingTime(world, site.originNode, float(site.radius), float(site.height), this.#gatherStart, this.#gatherEnd);
+                        If(valid.and(landS.greaterThanEqual(needS)).and(landS.lessThan(soonest.w)), () => {
+                            soonest.assign(vec4(world, landS));
+                            soonestColor.assign(color);
+                        });
+                        If(valid.and(landS.greaterThan(latest.w)), () => {
+                            latest.assign(vec4(world, landS));
+                            latestColor.assign(color);
+                        });
+                    }
+                    const found = soonest.w.lessThan(1e8);
+                    const chosen = select(found, soonest, latest);
+                    const chosenColor = select(found, soonestColor, latestColor);
+                    If(chosen.w.greaterThan(0), () => {
+                        targets.element(instanceIndex).assign(vec4(chosen.xyz, max(chosen.w, needS)));
+                        targetPaint.element(instanceIndex).assign(vec4(pow(chosenColor.rgb, vec3(2.2)), k));
+                    });
+                });
+            })().compute(count);
+        });
+
+        this.#step = Fn(() => {
+            const r = rest.element(instanceIndex);
+            const p = pos.element(instanceIndex);
+            const v = vel.element(instanceIndex);
+            const smallness = float(1).sub(paint.element(instanceIndex).w.div(MIN_GRAIN_M * GRAIN_RANGE));
+            If(fx.time.lessThan(r.w), () => {
+                p.w.assign(-1);
+            })
+                .ElseIf(p.w.lessThan(0), () => {
+                    const cells = crumblePiece(r.xz);
+                    const { c0, c1, c2 } = cells;
+                    const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
+                    const heights = crumbleHeights(capture, cells, fx.center.y);
+                    const now = crumbleMove(r.xyz, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity);
+                    const before = crumbleMove(r.xyz, fx.time.sub(SPAWN_STEP_S), c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity);
+                    const kick = vec3(grainSeed(6).sub(0.5), grainSeed(7).mul(0.6).add(0.2), grainSeed(8).sub(0.5)).mul(1.2);
+                    v.assign(vec4(now.sub(before).div(SPAWN_STEP_S).add(kick), 0));
+                    p.assign(vec4(now, 0));
+                    r.assign(vec4(now, r.w));
+                })
+                .Else(() => {
+                    const drag = mix(0.3, 2.5, smallness);
+                    const swirl = mx_noise_vec3(p.xyz.mul(0.12).add(vec3(0, fx.time.mul(0.4), 0))).mul(mix(0.5, 3, smallness));
+                    const accel = vec3(0, fx.gravity.negate(), 0).add(fx.wind.sub(v.xyz).mul(drag)).add(swirl);
+                    const velocity = v.xyz.add(accel.mul(this.#dt));
+                    v.assign(vec4(velocity, 0));
+                    p.assign(vec4(p.xyz.add(velocity.mul(this.#dt)), p.w.add(this.#dt)));
+                });
+        })().compute(count);
+
+        const view = (index) => {
+            const grain = pos.element(index);
+            const look = paint.element(index);
+            const released = rest.element(index);
+            const target = targets.element(index);
+            const targetLook = targetPaint.element(index);
+            const gathered = targetLook.w.greaterThanEqual(0);
+            const smallness = float(1).sub(look.w.div(MIN_GRAIN_M * GRAIN_RANGE));
+            const flightS = max(target.w.sub(released.w), 1e-3);
+            const flight = clamp(fx.time.sub(released.w).div(flightS), 0, 1);
+            const drop = flight.mul(FALL_LINEAR).add(flight.mul(flight).mul(1 - FALL_LINEAR));
+            const drift = smoothstep(DRIFT_FROM, 1, flight);
+            const path = vec3(mix(released.x, target.x, drift), mix(released.y, target.y, drop), mix(released.z, target.z, drift));
+            const pull = select(gathered, smoothstep(0, 0.3, flight), float(0));
+            const life = this.#life.mul(mix(0.7, 1.4, smallness));
+            const lifeFade = float(1).sub(smoothstep(life.mul(0.6), life, grain.w));
+            const landFade = float(1).sub(smoothstep(0.85, 1, flight));
+            return {
+                look,
+                released,
+                gathered,
+                flight,
+                shown: mix(grain.xyz, path, pull),
+                fade: select(gathered, landFade, lifeFade).mul(step(0, grain.w)),
+                tint: mix(look.rgb, targetLook.rgb, select(gathered, smoothstep(0.25, 0.95, flight), float(0))),
+            };
+        };
+
+        const g = view(instanceIndex);
+        const disc = uv().mul(2).sub(1);
+        const r2 = dot(disc, disc);
+        const normal = normalize(vec3(disc, sqrt(float(1).sub(r2).max(0))));
+        const shade = dot(normal, normalize(vec3(-0.4, 0.6, 0.7)))
+            .mul(0.45)
+            .add(0.55);
+        const material = this.material;
+        material.positionNode = modelWorldMatrixInverse.mul(vec4(g.shown, 1)).xyz;
+        const shrink = select(g.gathered, mix(1, 0.3, smoothstep(0.4, 1, g.flight)), float(1));
+        material.scaleNode = g.look.w.mul(g.fade).mul(shrink).mul(this.#invScale);
+        material.colorNode = vec4(g.tint.mul(shade), 1);
+        material.maskNode = r2.lessThan(1);
+
+        const puffIndex = instanceIndex.mul(PUFF_STRIDE);
+        const puff = view(puffIndex);
+        const puffSeed = (k) => hash(float(puffIndex).mul(17).add(k));
+        const ageS = max(fx.time.sub(puff.released.w), 0);
+        const billow = vec3(puffSeed(1).sub(0.5), puffSeed(2).mul(0.5), puffSeed(3).sub(0.5)).mul(ageS.mul(PUFF_SPREAD_MPS));
+        const puffSize = mix(PUFF_MIN_M, PUFF_MAX_M, smoothstep(0, PUFF_GROW_S, ageS)).mul(puffSeed(4).mul(0.6).add(0.7));
+        const softness = disc.length().mul(disc.length()).mul(-3).exp();
+        const cloudMaterial = new SpriteNodeMaterial({ transparent: true, depthWrite: false });
+        cloudMaterial.positionNode = modelWorldMatrixInverse.mul(vec4(puff.shown.add(billow), 1)).xyz;
+        cloudMaterial.scaleNode = puffSize.mul(step(0, ageS.sub(1e-3))).mul(this.#invScale);
+        cloudMaterial.colorNode = vec4(mix(puff.tint, vec3(...PUFF_LIGHT), 0.55), 1);
+        cloudMaterial.opacityNode = softness
+            .mul(puff.fade)
+            .mul(smoothstep(0, 0.6, ageS))
+            .mul(PUFF_OPACITY);
+        const cloud = new Sprite(cloudMaterial);
+        cloud.count = Math.ceil(count / PUFF_STRIDE);
+        cloud.frustumCulled = false;
+        this.add(cloud);
+        this.#cloud = cloud;
+    }
+}
+
+export const siteSignature = (sites) => sites.map((site) => `${site.source.ranges.map((r) => `${r.base}:${r.count}`).join(',')}|${site.radius}|${site.height}`).join(';');

@@ -52,7 +52,8 @@ const point = await splats.hitTest(raycaster.ray);
 ```
 
 For VR, `three/navigation.js` has `XRNavigation`, which moves a camera rig with the controllers,
-and `applyFlyControls` for the desktop camera. `src/main.js` uses both. Splats are blended in three.js's linear colour space, so
+and `applyFlyControls` for the desktop camera. `src/main.js` uses both. `budget` and `finestLod` can be changed while it runs: `finestLod` is the finest LOD level loaded (0 is full detail), so a small
+preview stays on coarse levels. The coarsest level always stays loaded, so `budget` cannot go below it. Splats are blended in three.js's linear colour space, so
 faint overlapping splats look slightly hazier than in the standalone viewer, which blends in display
 colour space.
 
@@ -72,7 +73,31 @@ renderer.setAnimationLoop(() => {
 });
 ```
 
-Tiles use lit glTF materials, so the scene needs lights.
+Tiles use lit glTF materials, so the scene needs lights. A tileset can be revealed, crumbled and faded:
+`reveal` (0–1) grows it outwards from `revealCenter` (world) and `opacity` dithers it out.
+
+`dissolve` (0–1 over `dissolveDurationS`) crumbles it from the rim inwards, around `dissolveCenter` (world): a crack
+front travels from the outermost tile to the centre over three quarters of the duration, splitting the surface into
+plates of about 6 m, 2.4 m pieces and 1 m crumbs. Plates and pieces only settle a few centimetres and tilt slightly;
+right behind the front each crumb breaks loose on its own and tumbles, drifts and falls, until it turns to dust. Set `dust = { count, windMps, lifeS, into }` for that dust: grains
+in sizes from 6 cm to 70 cm, taken from the surface with its colours and released where their crumb crumbles, then
+blown by the wind with gravity and turbulence. When the crumble starts the surface is rendered once from above
+(`surfaceCapture.js`; after the tiles settle it is warmed up a few tiles per frame, so the start does not stall) for the grains' places and colours and the pieces' pivot heights; `crumble.js` holds the
+fracture maths that the tiles and the grains share. Every crumb also gets a body under the surface
+(`CrumbleBodies.js`): cut walls down to `dissolveThicknessM` (default 1 m, varied per crumb) and an underside,
+shaped from the same cracks and moved with the same motion, so the pieces read as solid lumps of mud. Once every crumb has turned to dust the tileset stops drawing and streaming tiles, and the grains stop once they have faded, so a crumbled tileset costs nothing even while it is shown. Pieces and grains keep falling after `dissolve` reaches 1;
+setting it back to 0 makes the tileset whole again.
+
+With `into`, a list of `{ splats, origin, radius, height }` (world space), every grain is drawn into one of those splats from the
+moment it is released: it picks one of the splat's own Gaussians as its landing spot, spirals down a funnel over the splat's
+`origin` and lands as that Gaussian appears. The splat is built point by point through its `materialize` effect, which the
+tileset drives so grains and Gaussians share one landing time per point. `GaussianSplats.prepare(camera)` decodes a hidden
+splat's coarsest level, which the grains need to aim at it. A haze of large, faint puffs rides along with every 60th grain and billows out as it falls, so the
+streams read as a dust cloud without simulating anything extra.
+
+`GaussianSplats` has two effects of its own: `reveal = { progress, center }` grows the splats in from `center`, and
+`vignette = { center, radius, feather }` fades them out beyond `radius` metres. Positions are in world space;
+`null` turns an effect off.
 
 Supported scenes:
 
@@ -111,3 +136,44 @@ Settings are in `src/config.js`.
 ## Release
 
 Bump `version` in `package.json` and push to `main`; GitHub Actions publishes it.
+
+## Story runtime
+
+`src/story/World.js` plays one scene of a story (`dnd.schema.json` in Dust-n-Divide-Data): it builds the node tree
+(`src/story/nodes.js`), runs the graph's rules, steps through story points and drives the transitions below. The App and
+the Editor both play stories through it, so authoring previews exactly what visitors see.
+
+```js
+import { World } from '@splnlss/dust-n-divide-viewer/story/World.js';
+
+const world = new World({ renderer, story, scene, camera, onNavigate: (slug, entry) => {}, options: { budget: 1_000_000 } });
+three.add(world);
+await world.load();
+world.start();
+// every frame: world.update(dtS, camera); apply world.cameraPose to the camera while it is set
+// input: world.next(), world.back(), world.select(world.pick(raycaster))
+```
+
+## Transitions
+
+`src/transitions/` holds the transitions as plain modules, so the App and the Editor play them the same way:
+
+- `moves.js`: poses sampled over time (`done(elapsedS)`, `sample(elapsedS)`).
+  - `FlightPath`: key poses.
+  - `CameraMove`: one zoom-and-pan from the current view to a pose or a framing, optionally scaling a world node so the viewer shrinks into a diorama.
+  - `OrbitMove`: circles the camera around a point.
+  - `FlipMove`: turns a node over around a pivot.
+  - `FadeCut`: fades out, cuts to a pose and fades back in.
+- `ScreenFade.js`: a camera-locked quad for fading to a colour and closing an iris; it works the same in VR.
+- `BoxParticles.js`: snow, rain, air dust and wind streaks, wrapping inside a box on the GPU.
+- `LineReveal.js`: polylines drawn on by `progress`, with a bright head, for rivers.
+
+The splat and tileset classes carry the shader side:
+- `GaussianSplats.disperse = { origin, radius, progress, durationS, wind, gravity, mode }` breaks a splat apart. In `crumble` mode the edges go first and fall; in `wind` mode the points blow away downwind.
+- `GaussianSplats.grade = { tint, exposure }` and `Tileset.tint` / `Tileset.exposure` colour the scene, for example day to night.
+- `Tileset.setOverlay({ texture, bounds, opacity })` lays an image over the tiles from above.
+- `Tileset.rivers` (0–1) flows the rivers baked into the tiles (materials named like "river") in from the highest ground
+  down; until then they show as dry riverbeds. `Tileset.setEdgeFade({ center, radius, feather })` fades the tiles out
+  beyond a horizontal radius.
+- `BoxParticles` that fall (wind with a downward part) enter their box from the top after `restart()`, so snow and rain
+  begin falling when they start instead of appearing everywhere at once.

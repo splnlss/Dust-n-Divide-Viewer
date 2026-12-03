@@ -1,7 +1,22 @@
-import { Group, Raycaster, Sphere } from 'three/webgpu';
+import { Box3, Group, MathUtils, Raycaster, Sphere, Vector3 } from 'three/webgpu';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { TilesRenderer } from '3d-tiles-renderer';
 import { GLTFExtensionsPlugin } from '3d-tiles-renderer/plugins';
+import { TileEffects } from './tileEffects.js';
+import { CrumbleDust, siteSignature } from './CrumbleDust.js';
+import { CrumbleBodies } from './CrumbleBodies.js';
+import { CRUMB_M } from './crumble.js';
+import { SurfaceCapture } from './surfaceCapture.js';
+
+const MAX_STEP_S = 0.1;
+const CAPTURE_BUDGET_MS = 6;
+const CAPTURE_SETTLE_MS = 1000;
+const ALL_DUST_AT = 1.05;
+const DUST_FADED_AFTER_LIVES = 1.5;
+const GATHER_START = 0.35;
+const GATHER_END = 1.3;
+const MIN_FLIGHT = 0.2;
+const ALL_LANDED_AFTER_S = 1;
 
 export class Tileset extends Group {
     #renderer;
@@ -9,6 +24,22 @@ export class Tileset extends Group {
     #camera = null;
     #raycaster = new Raycaster();
     #errorTarget;
+    #capture = new SurfaceCapture();
+    #effects = new TileEffects(this.#capture);
+    #sphere = new Sphere();
+    #crumbleS = 0;
+    #lastUpdateMs = performance.now();
+    #dust = null;
+    #bodies = null;
+    #relief = null;
+    #lastModelMs = 0;
+    revealCenter = new Vector3();
+    dissolve = 0;
+    dissolveDurationS = 3;
+    dissolveCenter = new Vector3();
+    dissolveThicknessM = 1;
+    dust = null;
+    shadow = null;
 
     constructor(renderer, { errorTarget = 6 } = {}) {
         super();
@@ -25,15 +56,89 @@ export class Tileset extends Group {
         if (this.#tiles) this.#tiles.errorTarget = value;
     }
 
+    get reveal() {
+        return this.#effects.reveal.value;
+    }
+    set reveal(progress) {
+        this.#effects.reveal.value = progress;
+    }
+
+    get tint() {
+        return this.#effects.tint.value.toArray();
+    }
+    set tint(rgb) {
+        this.#effects.tint.value.fromArray(rgb ?? [1, 1, 1]);
+    }
+
+    get exposure() {
+        return this.#effects.exposure.value;
+    }
+    set exposure(value) {
+        this.#effects.exposure.value = value;
+    }
+
+    setOverlay({ texture = null, bounds = [0, 0, 1, 1], opacity = 1 } = {}) {
+        const effects = this.#effects;
+        if (texture) effects.overlay.value = texture;
+        effects.overlayBounds.value.set(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        effects.overlayOpacity.value = opacity;
+    }
+
+    get ready() {
+        return this.#capture.warmed;
+    }
+
+    get rivers() {
+        return this.#effects.rivers.value;
+    }
+    set rivers(progress) {
+        this.#effects.rivers.value = progress;
+    }
+
+    setSky({ zenith, horizon, ground }) {
+        const effects = this.#effects;
+        effects.skyZenith.value.fromArray(zenith);
+        effects.skyHorizon.value.fromArray(horizon);
+        effects.skyGround.value.fromArray(ground);
+    }
+
+    setEdgeFade(fade) {
+        const effects = this.#effects;
+        effects.edgeRadius.value = fade ? fade.radius : 1e9;
+        effects.edgeFeather.value = fade ? Math.max(fade.feather, 1e-3) : 1;
+        if (fade) effects.edgeCenter.value.set(fade.center.x, fade.center.z);
+    }
+
+    get sculpt() {
+        return this.#effects.sculpt.value;
+    }
+    set sculpt(progress) {
+        this.#effects.sculpt.value = progress;
+    }
+
+    get opacity() {
+        return this.#effects.opacity.value;
+    }
+    set opacity(value) {
+        this.#effects.opacity.value = value;
+    }
+
     get tiles() {
         return this.#tiles;
     }
 
     load(url) {
         this.#disposeTiles();
+        this.#capture.invalidate();
+        this.#relief = null;
         const tiles = new TilesRenderer(url);
         tiles.registerPlugin(new GLTFExtensionsPlugin({ meshoptDecoder: MeshoptDecoder }));
         tiles.errorTarget = this.#errorTarget;
+        tiles.addEventListener('load-model', ({ scene }) => {
+            this.#effects.apply(scene);
+            this.#lastModelMs = performance.now();
+            if (this.dissolve <= 0) this.#capture.invalidate();
+        });
         tiles.group.rotation.x = -Math.PI / 2;
         this.add(tiles.group);
         this.#tiles = tiles;
@@ -56,9 +161,160 @@ export class Tileset extends Group {
             this.#camera = camera;
         }
         tiles.setResolutionFromRenderer(camera, this.#renderer);
-        camera.updateMatrixWorld();
+        // The XR camera's world matrix already includes the rig; recomputing it from its parentless local matrix would drop it.
+        if (!camera.isArrayCamera) camera.updateMatrixWorld();
         this.updateMatrixWorld();
-        tiles.update();
+        const crumbled = this.#crumbled();
+        tiles.group.visible = !crumbled;
+        if (!crumbled) tiles.update();
+        const nowMs = performance.now();
+        const dtS = Math.min((nowMs - this.#lastUpdateMs) / 1000, MAX_STEP_S);
+        this.#lastUpdateMs = nowMs;
+        const sphere = this.boundingSphere(this.#sphere);
+        if (!sphere) return;
+        this.#effects.revealCenter.value.copy(this.revealCenter);
+        this.#effects.revealRadius.value = Math.max(1e-3, this.revealCenter.distanceTo(sphere.center) + sphere.radius);
+        if (this.sculpt < 1 || this.rivers < 1 || (this.shadow && (!this.#relief || (this.shadow.progress ?? 1) < 1))) this.#measureRelief(sphere);
+        this.#applyShadow();
+        this.#crumble(sphere, dtS);
+        this.#warmUpCapture(sphere);
+    }
+
+    #warmUpCapture(sphere) {
+        const settled = performance.now() - this.#lastModelMs > CAPTURE_SETTLE_MS && this.#tiles.loadProgress >= 1;
+        if (this.#capture.warmed || this.dissolve > 0 || !settled) return;
+        this.#capture.warmUp(this.#renderer, this.#tiles.group, sphere, CAPTURE_BUDGET_MS);
+        if (!this.#capture.warmed) return;
+        this.#startBodies();
+        this.#bodies.stop();
+    }
+
+    #crumble(sphere, dtS) {
+        const fx = this.#effects.crumble;
+        if (this.dissolve <= 0) {
+            this.#crumbleS = 0;
+            fx.time.value = 0;
+            this.#dust?.stop();
+            this.#bodies?.stop();
+            for (const site of this.dust?.into ?? []) site.splats.materialize = null;
+            return;
+        }
+        if (this.#crumbleS === 0) {
+            fx.center.value.copy(this.dissolveCenter);
+            fx.radius.value = this.#reachFrom(this.dissolveCenter);
+            fx.durationS.value = this.dissolveDurationS;
+            this.updateMatrixWorld(true);
+            this.#capture.capture(this.#renderer, this.#tiles.group, sphere);
+            this.#startBodies();
+            if (this.dust) this.#startDust();
+        }
+        this.#crumbleS = this.dissolve < 1 ? Math.max(this.#crumbleS, this.dissolve * this.dissolveDurationS) : this.#crumbleS + dtS;
+        fx.time.value = this.#crumbleS;
+        fx.wind.value.fromArray(this.dust?.windMps ?? [0, 0, 0]);
+        if (this.#crumbled()) this.#bodies?.stop();
+        else this.#bodies?.step();
+        const gather = this.#gatherWindow();
+        for (const site of this.dust?.into ?? []) site.splats.materialize = { origin: site.origin, radius: site.radius, height: site.height, startS: gather.startS, endS: gather.endS, timeS: this.#crumbleS };
+        const gathering = this.#dust?.sites.length > 0;
+        const doneS = gathering ? gather.endS + ALL_LANDED_AFTER_S : this.dissolveDurationS * ALL_DUST_AT + (this.dust?.lifeS ?? 4) * DUST_FADED_AFTER_LIVES;
+        if (this.#crumbleS > doneS) this.#dust?.stop();
+        else this.#dust?.step(dtS);
+    }
+
+    #gatherWindow() {
+        const durationS = this.dissolveDurationS;
+        return { startS: durationS * GATHER_START, endS: durationS * GATHER_END, minFlightS: durationS * MIN_FLIGHT };
+    }
+
+    #crumbled() {
+        return this.dissolve > 0 && this.#crumbleS > this.dissolveDurationS * ALL_DUST_AT;
+    }
+
+    #measureRelief(sphere) {
+        const bounds = new Box3();
+        const corner = new Vector3();
+        this.#tiles.group.traverse((o) => {
+            if (!o.isMesh || !o.visible) return;
+            if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+            const { min, max } = o.geometry.boundingBox;
+            for (let i = 0; i < 8; i++) bounds.expandByPoint(corner.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyMatrix4(o.matrixWorld));
+        });
+        const top = bounds.max.y;
+        const rim = bounds.min.y;
+        if (bounds.isEmpty() || top - rim < 1e-3) return;
+        const center = new Vector3(sphere.center.x, 0, sphere.center.z);
+        const reach = this.#reachFrom(center);
+        const rise = top - rim;
+        const radius = (reach * reach + rise * rise) / (2 * rise);
+        this.#effects.sculptCenter.value.set(center.x, top - radius, center.z);
+        this.#effects.sculptRadius.value = radius;
+        this.#effects.sculptRim.value = rim;
+        const position = this.getWorldPosition(new Vector3());
+        this.#relief = { rim: rim - position.y, top: top - position.y, footprintCenter: bounds.getCenter(new Vector3()).setY(rim).sub(position) };
+    }
+
+    #applyShadow() {
+        const effects = this.#effects;
+        const shadow = this.shadow;
+        effects.shadowOn.value = shadow && this.#relief ? 1 : 0;
+        if (!shadow || !this.#relief) return;
+        const { rim, top, footprintCenter } = this.#relief;
+        const position = this.getWorldPosition(new Vector3());
+        const feather = Math.max(shadow.featherM ?? 8, 1e-3);
+        const progress = shadow.progress ?? 1;
+        effects.shadowFeather.value = feather;
+        const restY = rim + (shadow.restM ?? 6);
+        effects.shadowRestY.value = shadow.sunrise ? position.y + restY : -1e9;
+        if (!shadow.sunrise) {
+            effects.shadowNormal.value.set(0, 1, 0);
+            effects.shadowLine.value = position.y + top + feather + (restY - top - feather) * progress;
+            return;
+        }
+        const azimuthRad = MathUtils.degToRad(shadow.azimuthDeg ?? 0);
+        const elevationRad = MathUtils.degToRad(MathUtils.lerp(shadow.startDeg ?? -90, 90, MathUtils.smoothstep(progress, 0, 1)));
+        const toLight = effects.shadowNormal.value.set(Math.sin(azimuthRad) * Math.cos(elevationRad), Math.sin(elevationRad), -Math.cos(azimuthRad) * Math.cos(elevationRad));
+        const pivot = position.add(footprintCenter);
+        pivot.y -= feather;
+        effects.shadowLine.value = pivot.dot(toLight);
+    }
+
+    #reachFrom(center) {
+        let reach = 1e-3;
+        const corner = new Vector3();
+        this.#tiles.group.traverse((o) => {
+            if (!o.isMesh || !o.visible) return;
+            if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+            const { min, max } = o.geometry.boundingBox;
+            for (let i = 0; i < 8; i++) {
+                corner.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyMatrix4(o.matrixWorld);
+                reach = Math.max(reach, Math.hypot(corner.x - center.x, corner.z - center.z));
+            }
+        });
+        return reach;
+    }
+
+    #startBodies() {
+        const columns = Math.ceil(this.#capture.size.value / CRUMB_M) + 3;
+        if (this.#bodies?.columns !== columns) {
+            this.#bodies?.removeFromParent();
+            this.#bodies?.dispose();
+            this.#bodies = new CrumbleBodies(this.#renderer, this.#effects, this.#capture, columns);
+            this.add(this.#bodies);
+        }
+        this.#bodies.start(this.dissolveThicknessM);
+    }
+
+    #startDust() {
+        const count = this.dust.count ?? 100000;
+        const sites = (this.dust.into ?? []).map((site) => ({ ...site, source: site.splats.gatherSource })).filter((site) => site.source?.ranges.length);
+        if (this.#dust?.count !== count || siteSignature(this.#dust.sites) !== siteSignature(sites)) {
+            this.#dust?.removeFromParent();
+            this.#dust?.dispose();
+            this.#dust = new CrumbleDust(this.#renderer, this.#effects.crumble, this.#capture, { count, sites });
+            this.add(this.#dust);
+        }
+        this.#dust.lifeS = this.dust.lifeS ?? 4;
+        this.#dust.start(this.#gatherWindow());
     }
 
     boundingSphere(target = new Sphere()) {
@@ -76,6 +332,11 @@ export class Tileset extends Group {
 
     dispose() {
         this.#disposeTiles();
+        this.#dust?.dispose();
+        this.#dust = null;
+        this.#bodies?.dispose();
+        this.#bodies = null;
+        this.#capture.dispose();
     }
 
     #disposeTiles() {
