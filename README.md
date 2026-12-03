@@ -97,13 +97,17 @@ streams read as a dust cloud without simulating anything extra.
 
 `GaussianSplats` has three effects of its own: `reveal = { progress, center }` grows the splats in from `center`,
 `vignette = { center, radius, feather }` fades them out beyond `radius` metres, and
-`focus = { matrix, feather, outsideOpacity, dustColor, driftShare, driftOpacity, windMps }` marks a zone of
-interest: `matrix` (world) turns a unit sphere into an ellipsoid, splats inside keep their colours, and splats outside
+`focus = { matrix, feather, outsideOpacity, dustColor, driftShare, driftOpacity, windMps, amount }` marks a zone of
+interest (`amount` 0–1 blends it in, default 1): `matrix` (world) turns a unit sphere into an ellipsoid, splats inside keep their colours, and splats outside
 turn to dust: `dustColor` (sRGB, default [0.66, 0.56, 0.44]) shaded a little by their own brightness, at `outsideOpacity`
 (default 0.1), blending over `feather` (a share of the radius, default 0.15). A `driftShare` of the dust (default 0.08)
 blows downwind with `windMps` (world, m/s) for a few seconds at half size and up to `driftOpacity` (default 0.5), fades
 out and comes back home to go again after a pause; with no wind it stays put. They move in the vertex shader, so the sort
 still uses their home places.
+`gather = { progress, from, to, radiusM, scale, spread }` pulls the splats into a model: `from` (world) moves to `to`
+(world) first and everything within `radiusM` follows by distance, `spread` setting how far behind the edges trail, while
+shrinking by `scale`; splats beyond `radiusM` fade out. Each splat eases out into the model as `progress` rises, and
+retraces the same path as it falls. The sort and culling use the pulled places too.
 `fog = { color, nearM, farM }` fades splats into `color` (sRGB) between `nearM` and `farM` metres from the eye; three.js's
 own `scene.fog` does the same for meshes, and is kept off the splats, which blend premultiplied.
 Positions are in world space; `null` turns an effect off.
@@ -132,7 +136,9 @@ pnpm dev
 
 Open the printed `https://` URL (accept the self-signed certificate warning). Add
 `?scene=<url>` to load another scene, or drop a `.ply` or `.sog` file onto the page.
-Settings are in `src/config.js`; `fog` and `haze` there fade the scene into the dusty horizon and put dust on two shells
+`M`, the Diorama button or the right controller's grip switches to diorama mode: the scene is pulled into a model about a
+metre across just below your eyes, the sky turns to dark space and a dot grid appears on the floor; switching back
+reverses it. Settings are in `src/config.js`; `fog` and `haze` there fade the scene into the dusty horizon and put dust on two shells
 around it (`src/three/DustHaze.js`) that the `wind` carries, so the dust has depth in VR and the far shell moves slower. Add `?focus` to try the zone of interest: drag the yellow ellipsoid's handles to move, rotate
 or stretch it (keys `1`, `2`, `3` switch between them) and set how the splats outside it look with the sliders.
 
@@ -140,7 +146,7 @@ or stretch it (keys `1`, `2`, `3` switch between them) and set how the splats ou
 |---|---|---|
 | Mouse + keyboard | left drag | `WASD` / arrows, `Q`/`E` down/up, wheel, right drag pans, `Shift` faster, `[`/`]` speed, `+`/`-` splat budget, double-click to jump there |
 | Touch | one-finger drag | two fingers pan and pinch |
-| Quest controllers | your head | left stick moves, right stick turns and flies, hold the trigger to aim the arc and release to jump, right `B`/`A` raise/lower the splat budget |
+| Quest controllers | your head | left stick moves, right stick turns and flies, hold the trigger to aim the arc and release to jump, right `B`/`A` raise/lower the splat budget, right grip toggles diorama |
 
 `demo/standalone.html` is the viewer without three.js, kept as the performance reference.
 

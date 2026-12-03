@@ -68,12 +68,12 @@ export class FocusTester {
         this.ellipsoid.scale.setScalar(s.radius * splats.matrixWorld.getMaxScaleOnAxis() * 0.35);
     }
 
-    apply(splats) {
+    apply(splats, { hidden = false, amount = 1 } = {}) {
         this.ellipsoid.updateMatrixWorld();
-        this.ellipsoid.visible = this.#on;
-        this.gizmo.enabled = this.#on;
-        this.gizmo.getHelper().visible = this.#on;
-        if (splats) splats.focus = this.#on ? { matrix: this.ellipsoid.matrixWorld, ...this.#look, windMps: this.windMps } : null;
+        this.ellipsoid.visible = this.#on && !hidden;
+        this.gizmo.enabled = this.#on && !hidden;
+        this.gizmo.getHelper().visible = this.#on && !hidden;
+        if (splats) splats.focus = this.#on && amount > 0 ? { matrix: this.ellipsoid.matrixWorld, ...this.#look, windMps: this.windMps, amount } : null;
     }
 
     get windMps() {

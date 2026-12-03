@@ -1,4 +1,5 @@
 import { invert, mat4, multiply, transformPoint } from '../math.js';
+import { GATHER_WGSL } from './gather.js';
 const BYTES_PER_SPLAT = 32;
 const BYTES_PER_DRAW = 12;
 const DRAW_BATCH = 1 << 16;
@@ -6,7 +7,8 @@ const QUAD_INDICES = [0, 1, 2, 2, 1, 3];
 const VIEW_STRIDE = 256;
 const VIEW_SIZE = 208;
 const MAX_VIEWS = 2;
-const FRAME_SIZE = 176;
+const FRAME_SIZE = 224;
+const NO_GATHER = new Float32Array(12);
 const OVERLAY_STRIDE = 28;
 export const OVERLAY_MAX_VERTICES = 4096;
 const PICK_SIZE = 112;
@@ -227,7 +229,7 @@ export class SplatRenderer {
             compute('decode', decodeSrc, 'main', decodeLayout),
             compute('decode ply', plySrc, 'main', layout([un(0), ro(1), rw(2), rw(3)])),
             compute('expand', expandSrc, 'main', expandLayout),
-            compute('key', stage(sortSrc, 0), 'key', keyLayout),
+            compute('key', stage(sortSrc, 0) + GATHER_WGSL, 'key', keyLayout),
             compute('scatter', stage(sortSrc, 2), 'scatter', scatterLayout),
             compute('tiebreak', stage(sortSrc, 3), 'tiebreak', tiebreakLayout, { NUM_BINS: this.sortBins, MAX_RUN: Math.max(2, this.tieBreak) }),
             ...['sumA', 'sumB', 'scanTop', 'scanB', 'scanC'].map((e) => compute(e, prefixCode, e, prefixLayout, prefixConst)),
@@ -595,6 +597,8 @@ export class SplatRenderer {
         f[41] = frame.near;
         f[42] = 1.3;
         f[43] = this.minOpacity;
+        f.set(frame.gather ?? NO_GATHER, 44);
+        this.lastSort.gatherProgress = frame.gather?.[8] ?? 0;
         this.device.queue.writeBuffer(this.frameUniform, 0, this.frameData);
     }
     sortPose(frame) {
@@ -616,7 +620,7 @@ export class SplatRenderer {
         const last = this.lastSort;
         if (this.sortDirty || !last || this.skipped >= this.sortSkip) return false;
         const now = this.sortPose(frame);
-        if (now.views !== last.views) return false;
+        if (now.views !== last.views || (frame.gather?.[8] ?? 0) !== last.gatherProgress) return false;
         const moved = Math.hypot(now.x - last.x, now.y - last.y, now.z - last.z);
         const cos = now.fx * last.fx + now.fy * last.fy + now.fz * last.fz;
         return moved < 0.01 && cos > 0.9976;

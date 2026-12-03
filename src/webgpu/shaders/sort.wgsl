@@ -12,6 +12,9 @@ struct Frame {
   near: f32,
   cullMargin: f32,
   minOpacity: f32,
+  gatherFrom: vec4f,
+  gatherTo: vec4f,
+  gatherProgress: vec4f,
 }
 
 const INVALID = 0xffffffffu;
@@ -32,7 +35,7 @@ fn key(@builtin(global_invocation_id) gid: vec3u) {
     keys[i] = INVALID;
     return;
   }
-  let p = a.pos;
+  let p = gather(a.pos, F.gatherFrom, F.gatherTo, F.gatherProgress).xyz;
   let p4 = vec4f(p, 1.0);
 
   var visible = false;

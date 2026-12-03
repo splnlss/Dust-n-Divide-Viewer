@@ -47,6 +47,8 @@ export class OverlayMesh extends Mesh {
 
 export class XRNavigation {
     budgetDir = 0;
+    modeToggles = 0;
+    #modeHeld = false;
     budgetSource = null;
     budget = 0;
     snapArmed = true;
@@ -158,6 +160,10 @@ export class XRNavigation {
             if (src.handedness === 'right' && buttons?.length > 5) {
                 this.budgetDir = buttons[5].pressed ? 1 : buttons[4].pressed ? -1 : 0;
                 this.budgetSource = src;
+            }
+            if (src.handedness === 'right' && buttons?.length > 1) {
+                if (buttons[1].pressed && !this.#modeHeld) this.modeToggles++;
+                this.#modeHeld = buttons[1].pressed;
             }
             const axes = src.gamepad?.axes;
             if (!axes || axes.length < 4) continue;

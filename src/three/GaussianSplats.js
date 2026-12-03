@@ -6,8 +6,10 @@ import { SplatScene } from '../scene/SplatScene.js';
 import { SplatRenderer } from '../webgpu/SplatRenderer.js';
 import { standalone } from '../platform.js';
 import { enableWebGpuHelp } from '../webgpuHelp.js';
+import { GATHER_WGSL } from '../webgpu/gather.js';
 
 const RELEASE_SHARE = 0.65;
+const gatherFn = wgslFn(GATHER_WGSL);
 const DUST_COLOR = [0.66, 0.56, 0.44];
 
 const DEFAULTS = {
@@ -44,12 +46,13 @@ export async function createWebGPURenderer(parameters = {}) {
 
 const splatVertex = (maxR2, alphaCut, antialiased) =>
     wgslFn(`
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, fogColor: vec4f, fogRange: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
   let DRIFT_SIZE = 0.5;
   let DRIFT_S = 6.0;
+  let GATHER_CROP = 1.25;
   let near = params.x;
   let minTrace = params.y;
   let maxExtent = params.z;
@@ -72,7 +75,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   var inFocus = 1.0;
   var focusAlpha = 1.0;
   var driftSize = 1.0;
-  if (focusDust.w > 0.5) {
+  if (focusDust.w > 0.0) {
     let reach = length((focus * vec4f(a.xyz, 1.0)).xyz);
     let featherEdge = 1.0 + max(focusLook.x, 1e-4);
     inFocus = 1.0 - smoothstep(1.0, featherEdge, reach);
@@ -89,14 +92,22 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
         let arc = sin(u * 3.14159265);
         let side = normalize(cross(focusWind.xyz, vec3f(0.0, 1.0, 0.0)) + vec3f(1e-5, 0.0, 0.0));
         let sway = sin(t * 1.7 + seed * 40.0) * 0.08 * windSpeed * moveS * arc;
-        center += focusWind.xyz * t + side * sway;
+        center += (focusWind.xyz * t + side * sway) * focusDust.w;
         focusAlpha = focusLook.w * arc + focusLook.y * (1.0 - smoothstep(0.0, 0.15, u));
         driftSize = mix(1.0, DRIFT_SIZE, smoothstep(0.0, 0.15, u));
       } else {
         focusAlpha = focusLook.y * smoothstep(0.0, min(restS, 2.0), t - moveS);
       }
     }
+    inFocus = mix(1.0, inFocus, focusDust.w);
+    focusAlpha = mix(1.0, focusAlpha, focusDust.w);
+    driftSize = mix(1.0, driftSize, focusDust.w);
   }
+  let pulled = gather(center, gatherFrom, gatherTo, gatherProgress);
+  center = pulled.xyz;
+  let gatherSize = mix(1.0, gatherTo.w, pulled.w);
+  focusAlpha *= mix(1.0, 1.0 - smoothstep(1.0, GATHER_CROP, distance(a.xyz, gatherFrom.xyz) / gatherFrom.w), pulled.w);
+  if (focusAlpha <= 0.0) { return culled; }
   let vp = (modelView * vec4f(center, 1.0)).xyz;
   let depth = -vp.z;
   if (depth < near) { return culled; }
@@ -124,7 +135,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let c0 = unpack2x16float(b.x);
   let c1 = unpack2x16float(b.y);
   let c2 = unpack2x16float(b.z);
-  let scale = bitcast<f32>(b.w) * grow * grow * driftSize * driftSize;
+  let scale = bitcast<f32>(b.w) * grow * grow * driftSize * driftSize * gatherSize * gatherSize;
   let S = mat3x3f(c0.x, c0.y, c1.x, c0.y, c1.y, c2.x, c1.x, c2.x, c2.y);
   let focal = 0.5 * viewport * vec2f(proj[0].x, proj[1].y);
   let r0 = vec3f(modelView[0].x, modelView[1].x, modelView[2].x);
@@ -169,7 +180,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let shown = mix(mix(dusty, linear, inFocus), fogColor.rgb, fogged);
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
   return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(shown, col.a), vec4f(0.0));
-}`);
+}`, [gatherFn]);
 
 const splatFragment = (maxR2, alphaCut) =>
     wgslFn(`
@@ -219,6 +230,10 @@ export class GaussianSplats extends Mesh {
     #fogColor = uniform(new Vector4());
     #fogRange = uniform(new Vector4());
     #fogLinear = new Color();
+    #gatherFrom = uniform(new Vector4(0, 0, 0, 1));
+    #gatherTo = uniform(new Vector4(0, 0, 0, 1));
+    #gatherProgress = uniform(new Vector4());
+    #gatherFrame = new Float32Array(12);
     #splatA = null;
     reveal = null;
     vignette = null;
@@ -227,6 +242,7 @@ export class GaussianSplats extends Mesh {
     grade = null;
     focus = null;
     fog = null;
+    gather = null;
     #lastFrame = -1;
 
     constructor(renderer, options = {}) {
@@ -325,6 +341,9 @@ export class GaussianSplats extends Mesh {
             focusWind: this.#focusWind,
             fogColor: this.#fogColor,
             fogRange: this.#fogRange,
+            gatherFrom: this.#gatherFrom,
+            gatherTo: this.#gatherTo,
+            gatherProgress: this.#gatherProgress,
         });
         const material = new NodeMaterial();
         material.vertexNode = packed.element(0);
@@ -390,8 +409,8 @@ export class GaussianSplats extends Mesh {
         }
         this.#updateEffects();
         const view = views[0].view;
-        this.scene.update(transformPoint(this.#invModel, [x, y, z]), transformDir(this.#invModel, [-view[2], -view[6], -view[10]]), performance.now());
-        renderer.render({ views, model, near, antialiased: this.scene.antialiased, minTrace: this.#options.minPixel ** 2, pick: this.pick, computeOnly: true });
+        this.scene.update(this.#lodEye(transformPoint(this.#invModel, [x, y, z])), transformDir(this.#invModel, [-view[2], -view[6], -view[10]]), performance.now());
+        renderer.render({ views, model, near, antialiased: this.scene.antialiased, minTrace: this.#options.minPixel ** 2, pick: this.pick, computeOnly: true, gather: this.gather ? this.#gatherFrame : null });
     }
 
     #updateEffects() {
@@ -437,15 +456,16 @@ export class GaussianSplats extends Mesh {
             this.#scatterShape.value.set(0, sc.durationS * RELEASE_SHARE, sc.radius / worldScale, sc.mode === 'wind' ? 1 : 0);
         }
         const f = this.focus;
-        this.#focusDust.value.w = f ? 1 : 0;
+        this.#focusDust.value.w = f ? (f.amount ?? 1) : 0;
         if (f) {
             const dust = this.#dustColor.setRGB(...(f.dustColor ?? DUST_COLOR), SRGBColorSpace);
             this.#focus.value.copy(f.matrix).invert().multiply(this.matrixWorld);
             this.#focusLook.value.set(f.feather ?? 0.15, f.outsideOpacity ?? 0.1, f.driftShare ?? 0.08, f.driftOpacity ?? 0.5);
-            this.#focusDust.value.set(dust.r, dust.g, dust.b, 1);
+            this.#focusDust.value.set(dust.r, dust.g, dust.b, f.amount ?? 1);
             const wind = transformDir(invModel, f.windMps ?? [0, 0, 0]);
             this.#focusWind.value.set(wind[0], wind[1], wind[2], performance.now() / 1000);
         }
+        this.#updateGather(invModel, worldScale);
         const fog = this.fog;
         this.#fogColor.value.w = fog ? 1 : 0;
         if (fog) {
@@ -463,6 +483,25 @@ export class GaussianSplats extends Mesh {
             vignette.w = 1e9;
             soft.y = 0;
         }
+    }
+
+    #updateGather(invModel, worldScale) {
+        const g = this.gather;
+        this.#gatherProgress.value.set(g ? g.progress : 0, g?.spread ?? 1.5, 0, 0);
+        if (!g) return;
+        const from = transformPoint(invModel, g.from.toArray());
+        const to = transformPoint(invModel, g.to.toArray());
+        this.#gatherFrom.value.set(from[0], from[1], from[2], g.radiusM / worldScale);
+        this.#gatherTo.value.set(to[0], to[1], to[2], g.scale);
+        this.#gatherFrame.set([...this.#gatherFrom.value.toArray(), ...this.#gatherTo.value.toArray(), ...this.#gatherProgress.value.toArray()]);
+    }
+
+    #lodEye(eye) {
+        const g = this.gather;
+        if (!g || g.progress < 0.5) return eye;
+        const from = this.#gatherFrom.value;
+        const to = this.#gatherTo.value;
+        return [0, 1, 2].map((i) => from.getComponent(i) + (eye[i] - to.getComponent(i)) / to.w);
     }
 
     async hitTest(ray, maxDistance = 300) {

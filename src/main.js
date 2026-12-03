@@ -1,5 +1,5 @@
 import { BoxGeometry, Color, DirectionalLight, Fog, Group, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Raycaster, Scene, SRGBColorSpace, TorusKnotGeometry, Vector2, Vector3 } from 'three/webgpu';
-import { mix, positionWorldDirection, select, smoothstep, vec3 } from 'three/tsl';
+import { mix, positionWorldDirection, select, smoothstep, uniform, vec3 } from 'three/tsl';
 import { FlyControls } from './controls.js';
 import { BudgetControl } from './budgetControl.js';
 import { config, standalone } from './config.js';
@@ -8,6 +8,8 @@ import { XRNavigation, applyFlyControls } from './three/navigation.js';
 import { isPlyName } from './scene/ply.js';
 import { FocusTester } from './focusTester.js';
 import { DustHaze } from './three/DustHaze.js';
+import { DotGrid } from './three/DotGrid.js';
+import { ModeSwitch } from './modes.js';
 
 const SKATEPARK_URL = 'https://code.playcanvas.com/examples_data/example_skatepark_03/lod-meta.json';
 const PRESETS = [{ match: /code\.playcanvas\.com\/examples_data\//, rot: [-90, 0, 0] }];
@@ -43,11 +45,15 @@ const note = document.getElementById('note');
 const vrButton = document.getElementById('vr');
 const dropHint = document.getElementById('drop');
 
-function skyNode({ zenith, horizon, ground }) {
+function gradientNode({ zenith, horizon, ground }) {
     const e = positionWorldDirection.y;
     const up = mix(vec3(...horizon), vec3(...zenith), e.max(0).pow(0.55));
     const down = mix(vec3(...horizon), vec3(...ground), smoothstep(0, 0.25, e.negate()));
-    return select(e.greaterThanEqual(0), up, down).pow(2.2);
+    return select(e.greaterThanEqual(0), up, down);
+}
+
+function skyNode(sky, space, toSpace) {
+    return mix(gradientNode(sky), gradientNode(space), toSpace).pow(2.2);
 }
 
 function showError(err) {
@@ -64,13 +70,17 @@ async function main() {
     renderer.xr.enabled = true;
 
     const scene = new Scene();
-    if (settings.sky) scene.backgroundNode = skyNode(settings.sky);
+    const toSpace = uniform(0);
+    if (settings.sky) scene.backgroundNode = skyNode(settings.sky, settings.space, toSpace);
     else scene.background = new Color().setRGB(...settings.background, SRGBColorSpace);
 
     const fogColor = settings.sky?.horizon ?? settings.background;
     if (settings.fog) scene.fog = new Fog(new Color().setRGB(...fogColor, SRGBColorSpace), settings.fog.nearM, settings.fog.farM);
     const haze = settings.haze ? new DustHaze({ ...settings.haze, color: fogColor }) : null;
     if (haze) scene.add(haze);
+    const modes = new ModeSwitch(settings.diorama);
+    const grid = new DotGrid(settings.dotGrid);
+    scene.add(grid);
 
     const camera = new PerspectiveCamera(settings.fov, innerWidth / innerHeight, 0.05, 1000);
     const rig = new Group();
@@ -168,6 +178,24 @@ async function main() {
     function openSafely(source) {
         open(source).catch(showError);
     }
+
+    const modeButton = document.getElementById('mode');
+    function toggleMode() {
+        const splats = current?.scene ? current : null;
+        if (!splats) return;
+        const eye = camera.getWorldPosition(new Vector3());
+        modes.toggle({
+            camera,
+            center: splats.localToWorld(new Vector3(...splats.scene.center)),
+            sceneRadiusM: splats.scene.radius * splats.matrixWorld.getMaxScaleOnAxis(),
+            floorY: renderer.xr.isPresenting ? rig.position.y : eye.y - EYE_HEIGHT,
+        });
+        modeButton.textContent = modes.diorama ? 'Scene' : 'Diorama';
+    }
+    modeButton.addEventListener('click', toggleMode);
+    addEventListener('keydown', (e) => {
+        if (e.code === 'KeyM' && !e.repeat) toggleMode();
+    });
 
     const raycaster = new Raycaster();
     canvas.addEventListener('dblclick', async (e) => {
@@ -303,8 +331,22 @@ async function main() {
             nav.overlay.visible = false;
             if (splats) splats.pick = null;
         }
-        focusTester?.apply(splats);
-        haze?.blow(focusTester?.windMps ?? settings.wind, Math.min(dtMs / 1000, 0.1));
+        if (nav.modeToggles > 0) {
+            nav.modeToggles = 0;
+            toggleMode();
+        }
+        modes.update(Math.min(dtMs / 1000, 0.1));
+        const dioramaShare = modes.share;
+        if (splats) splats.gather = modes.gather;
+        toSpace.value = dioramaShare;
+        grid.opacity = dioramaShare;
+        grid.follow(camera, modes.floorY);
+        for (const object of testObjects) object.visible = modes.progress === 0;
+        focusTester?.apply(splats, { hidden: modes.progress > 0, amount: 1 - dioramaShare });
+        if (haze) {
+            haze.opacity = 1 - dioramaShare;
+            haze.blow(focusTester?.windMps ?? settings.wind, Math.min(dtMs / 1000, 0.1));
+        }
         renderer.render(scene, camera);
         frames++;
         updateHud(now);

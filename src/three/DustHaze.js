@@ -10,6 +10,7 @@ const EVOLVE = 0.02;
 export class DustHaze extends Group {
     #travelled = uniform(new Vector3());
     #wind = new Vector3();
+    #opacity = uniform(1);
 
     constructor({ color, radiiM = [35, 70], height = 0.4, strength = 0.7 }) {
         super();
@@ -25,12 +26,20 @@ export class DustHaze extends Group {
             const band = float(1).sub(smoothstep(0, height, e)).mul(smoothstep(LOWEST_ELEVATION, LOWEST_ELEVATION + BOTTOM_FADE, e));
             const material = new MeshBasicNodeMaterial({ side: BackSide, transparent: true, depthWrite: false, fog: false });
             material.colorNode = vec3(dust.r, dust.g, dust.b).mul(mix(0.8, 1.15, waves));
-            material.opacityNode = band.mul(waves).mul(strength / radiiM.length);
+            material.opacityNode = band.mul(waves).mul(strength / radiiM.length).mul(this.#opacity);
             const shell = new Mesh(new SphereGeometry(radiusM, 64, 12, 0, 2 * Math.PI, thetaStart, thetaLength), material);
             shell.renderOrder = -1;
             shell.frustumCulled = false;
             this.add(shell);
         });
+    }
+
+    get opacity() {
+        return this.#opacity.value;
+    }
+    set opacity(value) {
+        this.#opacity.value = value;
+        this.visible = value > 0;
     }
 
     blow(windMps, dtS) {
