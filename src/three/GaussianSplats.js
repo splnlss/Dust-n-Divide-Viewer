@@ -1,4 +1,4 @@
-import { BufferAttribute, BufferGeometry, CustomBlending, IndirectStorageBufferAttribute, Mesh, NodeMaterial, OneFactor, OneMinusSrcAlphaFactor, StorageBufferAttribute, Vector2, Vector3, Vector4, WebGPURenderer } from 'three/webgpu';
+import { BufferAttribute, BufferGeometry, Color, CustomBlending, IndirectStorageBufferAttribute, Matrix4, Mesh, NodeMaterial, OneFactor, OneMinusSrcAlphaFactor, SRGBColorSpace, StorageBufferAttribute, Vector2, Vector3, Vector4, WebGPURenderer } from 'three/webgpu';
 import { cameraProjectionMatrix, modelViewMatrix, storage, uniform, varying, vec4, vertexIndex, wgslFn } from 'three/tsl';
 import { invert, mat4, transformDir, transformPoint } from '../math.js';
 import { closePly, isPlyName, openPly } from '../scene/ply.js';
@@ -8,6 +8,7 @@ import { standalone } from '../platform.js';
 import { enableWebGpuHelp } from '../webgpuHelp.js';
 
 const RELEASE_SHARE = 0.65;
+const DUST_COLOR = [0.66, 0.56, 0.44];
 
 const DEFAULTS = {
     budget: standalone ? 1_000_000 : 3_000_000,
@@ -43,10 +44,12 @@ export async function createWebGPURenderer(parameters = {}) {
 
 const splatVertex = (maxR2, alphaCut, antialiased) =>
     wgslFn(`
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, fogColor: vec4f, fogRange: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
+  let DRIFT_SIZE = 0.5;
+  let DRIFT_S = 6.0;
   let near = params.x;
   let minTrace = params.y;
   let maxExtent = params.z;
@@ -65,6 +68,34 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
     center = a.xyz + (scatterDrift.xyz + tumble) * since + scatterDown.xyz * (0.5 * scatterDrift.w * since * since);
     scatterFade = 1.0 - smoothstep(0.0, scatterDown.w, since);
     if (scatterFade <= 0.0) { return culled; }
+  }
+  var inFocus = 1.0;
+  var focusAlpha = 1.0;
+  var driftSize = 1.0;
+  if (focusDust.w > 0.5) {
+    let reach = length((focus * vec4f(a.xyz, 1.0)).xyz);
+    let featherEdge = 1.0 + max(focusLook.x, 1e-4);
+    inFocus = 1.0 - smoothstep(1.0, featherEdge, reach);
+    focusAlpha = mix(focusLook.y, 1.0, inFocus);
+    let seed = fract(sin(dot(a.xyz, vec3f(93.989, 67.345, 21.427))) * 24634.6345);
+    let windSpeed = length(focusWind.xyz);
+    if (inFocus <= 0.0 && seed < focusLook.z && windSpeed > 1e-5) {
+      let moveS = DRIFT_S * (0.6 + 0.8 * fract(seed * 3.17));
+      let restS = moveS * (0.5 + fract(seed * 7.31));
+      let cycleS = moveS + restS;
+      let t = (focusWind.w + fract(seed * 13.7) * cycleS) % cycleS;
+      if (t < moveS) {
+        let u = t / moveS;
+        let arc = sin(u * 3.14159265);
+        let side = normalize(cross(focusWind.xyz, vec3f(0.0, 1.0, 0.0)) + vec3f(1e-5, 0.0, 0.0));
+        let sway = sin(t * 1.7 + seed * 40.0) * 0.08 * windSpeed * moveS * arc;
+        center += focusWind.xyz * t + side * sway;
+        focusAlpha = focusLook.w * arc + focusLook.y * (1.0 - smoothstep(0.0, 0.15, u));
+        driftSize = mix(1.0, DRIFT_SIZE, smoothstep(0.0, 0.15, u));
+      } else {
+        focusAlpha = focusLook.y * smoothstep(0.0, min(restS, 2.0), t - moveS);
+      }
+    }
   }
   let vp = (modelView * vec4f(center, 1.0)).xyz;
   let depth = -vp.z;
@@ -88,11 +119,12 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let grow = clamp((revealIn.w - toReveal) / max(soft.x, 1e-4), 0.0, 1.0) * appear * scatterFade;
   let toVignette = distance(a.xyz, vignetteIn.xyz) + (jitter - 0.5) * soft.y;
   col.a *= grow * (1.0 - smoothstep(vignetteIn.w, vignetteIn.w + max(soft.y, 1e-4), toVignette));
+  col.a *= focusAlpha;
   if (col.a < ALPHA_CUT) { return culled; }
   let c0 = unpack2x16float(b.x);
   let c1 = unpack2x16float(b.y);
   let c2 = unpack2x16float(b.z);
-  let scale = bitcast<f32>(b.w) * grow * grow;
+  let scale = bitcast<f32>(b.w) * grow * grow * driftSize * driftSize;
   let S = mat3x3f(c0.x, c0.y, c1.x, c0.y, c1.y, c2.x, c1.x, c2.x, c2.y);
   let focal = 0.5 * viewport * vec2f(proj[0].x, proj[1].y);
   let r0 = vec3f(modelView[0].x, modelView[1].x, modelView[2].x);
@@ -132,8 +164,11 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
   let off = corner.x * e1 * ax + corner.y * e2 * vec2f(-ax.y, ax.x);
   let linear = select(pow((col.rgb + 0.055) / 1.055, vec3f(2.4)), col.rgb / 12.92, col.rgb <= vec3f(0.04045)) * grade.rgb * grade.w;
+  let dusty = focusDust.rgb * (0.7 + 0.6 * sqrt(dot(linear, vec3f(0.2126, 0.7152, 0.0722))));
+  let fogged = select(0.0, clamp((length(vp) - fogRange.x) / max(fogRange.y - fogRange.x, 1e-4), 0.0, 1.0), fogColor.w > 0.5);
+  let shown = mix(mix(dusty, linear, inFocus), fogColor.rgb, fogged);
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
-  return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(linear, col.a), vec4f(0.0));
+  return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(shown, col.a), vec4f(0.0));
 }`);
 
 const splatFragment = (maxR2, alphaCut) =>
@@ -176,12 +211,22 @@ export class GaussianSplats extends Mesh {
     #scatterDown = uniform(new Vector4(0, -1, 0, 1));
     #scatterShape = uniform(new Vector4());
     #grade = uniform(new Vector4(1, 1, 1, 1));
+    #focus = uniform(new Matrix4());
+    #focusLook = uniform(new Vector4());
+    #focusDust = uniform(new Vector4());
+    #focusWind = uniform(new Vector4());
+    #dustColor = new Color();
+    #fogColor = uniform(new Vector4());
+    #fogRange = uniform(new Vector4());
+    #fogLinear = new Color();
     #splatA = null;
     reveal = null;
     vignette = null;
     materialize = null;
     disperse = null;
     grade = null;
+    focus = null;
+    fog = null;
     #lastFrame = -1;
 
     constructor(renderer, options = {}) {
@@ -274,11 +319,18 @@ export class GaussianSplats extends Mesh {
             scatterDown: this.#scatterDown,
             scatterShape: this.#scatterShape,
             grade: this.#grade,
+            focus: this.#focus,
+            focusLook: this.#focusLook,
+            focusDust: this.#focusDust,
+            focusWind: this.#focusWind,
+            fogColor: this.#fogColor,
+            fogRange: this.#fogRange,
         });
         const material = new NodeMaterial();
         material.vertexNode = packed.element(0);
         material.fragmentNode = splatFragment(maxR2, renderer.alphaCut)({ q: varying(packed.element(1).xy), color: varying(packed.element(2)) });
         material.transparent = true;
+        material.fog = false;
         material.depthWrite = false;
         material.depthTest = true;
         material.blending = CustomBlending;
@@ -383,6 +435,23 @@ export class GaussianSplats extends Mesh {
             this.#scatterDrift.value.set(drift[0], drift[1], drift[2], (sc.gravity ?? 0) / worldScale);
             this.#scatterDown.value.set(down[0] / downLength, down[1] / downLength, down[2] / downLength, sc.durationS * (1 - RELEASE_SHARE));
             this.#scatterShape.value.set(0, sc.durationS * RELEASE_SHARE, sc.radius / worldScale, sc.mode === 'wind' ? 1 : 0);
+        }
+        const f = this.focus;
+        this.#focusDust.value.w = f ? 1 : 0;
+        if (f) {
+            const dust = this.#dustColor.setRGB(...(f.dustColor ?? DUST_COLOR), SRGBColorSpace);
+            this.#focus.value.copy(f.matrix).invert().multiply(this.matrixWorld);
+            this.#focusLook.value.set(f.feather ?? 0.15, f.outsideOpacity ?? 0.1, f.driftShare ?? 0.08, f.driftOpacity ?? 0.5);
+            this.#focusDust.value.set(dust.r, dust.g, dust.b, 1);
+            const wind = transformDir(invModel, f.windMps ?? [0, 0, 0]);
+            this.#focusWind.value.set(wind[0], wind[1], wind[2], performance.now() / 1000);
+        }
+        const fog = this.fog;
+        this.#fogColor.value.w = fog ? 1 : 0;
+        if (fog) {
+            const color = this.#fogLinear.setRGB(...fog.color, SRGBColorSpace);
+            this.#fogColor.value.set(color.r, color.g, color.b, 1);
+            this.#fogRange.value.set(fog.nearM / worldScale, fog.farM / worldScale, 0, 0);
         }
         const g = this.grade;
         this.#grade.value.set(g?.tint?.[0] ?? 1, g?.tint?.[1] ?? 1, g?.tint?.[2] ?? 1, g?.exposure ?? 1);

@@ -46,18 +46,27 @@ export const config = {
     teleportCancel: 60,
     // splats grow in from the camera start position on load (front at speed·t + ½·acceleration·t² metres; lift scales the wobble); null disables
     reveal: { speed: 3, acceleration: 8, lift: 1 },
-    sky: { zenith: [0.24, 0.45, 0.78], horizon: [0.72, 0.83, 0.93], ground: [0.38, 0.38, 0.36] },
+    sky: { zenith: [0.24, 0.45, 0.78], horizon: [0.7, 0.6, 0.47], ground: [0.5, 0.41, 0.31] },
+    // moving dust on shells radiiM metres around the scene, for depth in VR, carried by wind: strength 0–1, height above the horizon (0 level, 1 straight up); null turns it off
+    haze: { radiiM: [35, 70], strength: 0.7, height: 0.4 },
+    // wind in m/s (world x, y, z): carries the dust on the haze shells and the drifting dust of a zone of interest
+    wind: [1.5, 0, 0.4],
+    // splats and meshes fade into the sky's horizon colour between nearM and farM metres from the eye; null turns it off
+    fog: { nearM: 15, farM: 90 },
     background: [0.04, 0.04, 0.05],
     stereo: false,
     log: false,
     wander: 0,
     // adds a red cube and a spinning blue knot to the scene, for checking occlusion between meshes and splats
     testObjects: true,
+    // shows a movable ellipsoid zone of interest with sliders for how the splats outside it look; ?focus turns it on
+    focusTest: false,
 };
 
 const q = new URLSearchParams(location.search);
 export const backendChoice = ['webgpu', 'webgl'].includes(q.get('backend')) ? q.get('backend') : null;
 if (q.get('scene')) config.scene = q.get('scene');
+if (q.has('focus')) config.focusTest = true;
 const xrBudget = Number(q.get('xrbudget'));
 if (q.get('xrbudget') && Number.isFinite(xrBudget) && xrBudget > 0) config.xrBudget = Math.round(xrBudget);
 for (const [param, key] of [

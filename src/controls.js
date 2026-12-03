@@ -6,6 +6,7 @@ export class FlyControls {
     keys = new Set();
     pointers = new Map();
     pair = null;
+    enabled = true;
 
     constructor(el, opts = {}) {
         const signal = opts.signal;
@@ -15,6 +16,7 @@ export class FlyControls {
         el.addEventListener(
             'pointerdown',
             (e) => {
+                if (!this.enabled) return;
                 el.setPointerCapture(e.pointerId);
                 const touch = e.pointerType === 'touch';
                 this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch, mode: touch || e.button === 0 ? 'look' : 'pan' });

@@ -98,6 +98,36 @@
                 border-radius: 12px;
                 background: rgba(16, 16, 20, 0.6);
             }
+            #focus {
+                position: fixed;
+                left: 12px;
+                bottom: 12px;
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                padding: 8px 10px;
+                width: 26ch;
+                background: rgba(16, 16, 20, 0.72);
+                border-radius: 6px;
+            }
+            #focus input[type='range'] {
+                display: block;
+                width: 100%;
+            }
+            #focus .modes {
+                display: flex;
+                gap: 4px;
+            }
+            #focus button {
+                font-size: 12px;
+                padding: 4px 8px;
+                background: #2a2a33;
+                border-color: #44444f;
+            }
+            #focus button.active {
+                background: #2b36a8;
+                border-color: #5b6cff;
+            }
             #drop[hidden] {
                 display: none;
             }

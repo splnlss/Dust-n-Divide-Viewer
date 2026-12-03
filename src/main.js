@@ -1,4 +1,4 @@
-import { BoxGeometry, Color, DirectionalLight, Group, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Raycaster, Scene, SRGBColorSpace, TorusKnotGeometry, Vector2, Vector3 } from 'three/webgpu';
+import { BoxGeometry, Color, DirectionalLight, Fog, Group, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Raycaster, Scene, SRGBColorSpace, TorusKnotGeometry, Vector2, Vector3 } from 'three/webgpu';
 import { mix, positionWorldDirection, select, smoothstep, vec3 } from 'three/tsl';
 import { FlyControls } from './controls.js';
 import { BudgetControl } from './budgetControl.js';
@@ -6,6 +6,8 @@ import { config, standalone } from './config.js';
 import { GaussianSplats, createWebGPURenderer } from './three/GaussianSplats.js';
 import { XRNavigation, applyFlyControls } from './three/navigation.js';
 import { isPlyName } from './scene/ply.js';
+import { FocusTester } from './focusTester.js';
+import { DustHaze } from './three/DustHaze.js';
 
 const SKATEPARK_URL = 'https://code.playcanvas.com/examples_data/example_skatepark_03/lod-meta.json';
 const PRESETS = [{ match: /code\.playcanvas\.com\/examples_data\//, rot: [-90, 0, 0] }];
@@ -65,6 +67,11 @@ async function main() {
     if (settings.sky) scene.backgroundNode = skyNode(settings.sky);
     else scene.background = new Color().setRGB(...settings.background, SRGBColorSpace);
 
+    const fogColor = settings.sky?.horizon ?? settings.background;
+    if (settings.fog) scene.fog = new Fog(new Color().setRGB(...fogColor, SRGBColorSpace), settings.fog.nearM, settings.fog.farM);
+    const haze = settings.haze ? new DustHaze({ ...settings.haze, color: fogColor }) : null;
+    if (haze) scene.add(haze);
+
     const camera = new PerspectiveCamera(settings.fov, innerWidth / innerHeight, 0.05, 1000);
     const rig = new Group();
     rig.add(camera);
@@ -99,6 +106,8 @@ async function main() {
     }
 
     let current = null;
+    const focusTester = settings.focusTest ? new FocusTester({ scene, camera, canvas, controls, windMps: settings.wind }) : null;
+    if (focusTester) focusTester.onReset = () => current?.scene && focusTester.placeAround(current);
 
     async function open(source) {
         if (current) {
@@ -128,6 +137,9 @@ async function main() {
         splats.scale.setScalar(settings.scale);
         scene.add(splats);
         splats.updateMatrixWorld();
+        focusTester?.placeAround(splats);
+        if (settings.fog) splats.fog = { color: fogColor, ...settings.fog };
+        haze?.position.copy(splats.localToWorld(new Vector3(...splats.scene.center)));
         const s = splats.scene;
         if (!preset.pos && s.totalSplats === RONDA.totalSplats) preset = { ...preset, ...RONDA };
         const focus = splats.localToWorld(new Vector3(...s.center)).toArray();
@@ -291,6 +303,8 @@ async function main() {
             nav.overlay.visible = false;
             if (splats) splats.pick = null;
         }
+        focusTester?.apply(splats);
+        haze?.blow(focusTester?.windMps ?? settings.wind, Math.min(dtMs / 1000, 0.1));
         renderer.render(scene, camera);
         frames++;
         updateHud(now);

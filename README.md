@@ -95,9 +95,18 @@ tileset drives so grains and Gaussians share one landing time per point. `Gaussi
 splat's coarsest level, which the grains need to aim at it. A haze of large, faint puffs rides along with every 60th grain and billows out as it falls, so the
 streams read as a dust cloud without simulating anything extra.
 
-`GaussianSplats` has two effects of its own: `reveal = { progress, center }` grows the splats in from `center`, and
-`vignette = { center, radius, feather }` fades them out beyond `radius` metres. Positions are in world space;
-`null` turns an effect off.
+`GaussianSplats` has three effects of its own: `reveal = { progress, center }` grows the splats in from `center`,
+`vignette = { center, radius, feather }` fades them out beyond `radius` metres, and
+`focus = { matrix, feather, outsideOpacity, dustColor, driftShare, driftOpacity, windMps }` marks a zone of
+interest: `matrix` (world) turns a unit sphere into an ellipsoid, splats inside keep their colours, and splats outside
+turn to dust: `dustColor` (sRGB, default [0.66, 0.56, 0.44]) shaded a little by their own brightness, at `outsideOpacity`
+(default 0.1), blending over `feather` (a share of the radius, default 0.15). A `driftShare` of the dust (default 0.08)
+blows downwind with `windMps` (world, m/s) for a few seconds at half size and up to `driftOpacity` (default 0.5), fades
+out and comes back home to go again after a pause; with no wind it stays put. They move in the vertex shader, so the sort
+still uses their home places.
+`fog = { color, nearM, farM }` fades splats into `color` (sRGB) between `nearM` and `farM` metres from the eye; three.js's
+own `scene.fog` does the same for meshes, and is kept off the splats, which blend premultiplied.
+Positions are in world space; `null` turns an effect off.
 
 Supported scenes:
 
@@ -123,7 +132,9 @@ pnpm dev
 
 Open the printed `https://` URL (accept the self-signed certificate warning). Add
 `?scene=<url>` to load another scene, or drop a `.ply` or `.sog` file onto the page.
-Settings are in `src/config.js`.
+Settings are in `src/config.js`; `fog` and `haze` there fade the scene into the dusty horizon and put dust on two shells
+around it (`src/three/DustHaze.js`) that the `wind` carries, so the dust has depth in VR and the far shell moves slower. Add `?focus` to try the zone of interest: drag the yellow ellipsoid's handles to move, rotate
+or stretch it (keys `1`, `2`, `3` switch between them) and set how the splats outside it look with the sliders.
 
 | Device | Look | Move |
 |---|---|---|
