@@ -120,9 +120,8 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
     let d = a.xyz - build.xyz;
     let up = dot(d, buildUp.xyz);
     let across = d - buildUp.xyz * up;
-    let r = length(across);
-    let turn = atan2(dot(across, cross(buildSide.xyz, buildUp.xyz)), dot(across, buildSide.xyz));
-    let order = clamp(0.6 * r / buildSide.w + 0.4 * clamp(up / buildUp.w, 0.0, 1.0) + 0.06 * fract(turn / 6.2831853 + 2.0 * r / buildSide.w), 0.0, 1.0);
+    let along = dot(across, buildSide.xyz) / buildSide.w;
+    let order = clamp(0.85 * clamp(0.5 + 0.5 * along, 0.0, 1.0) + 0.15 * clamp(up / buildUp.w, 0.0, 1.0), 0.0, 1.0);
     let landS = mix(buildTimes.x, buildTimes.y, order);
     appear = smoothstep(landS - 0.1, landS + 0.4, build.w);
     if (appear <= 0.0) { return culled; }
@@ -435,7 +434,7 @@ export class GaussianSplats extends Mesh {
         if (m) {
             const c = transformPoint(invModel, m.origin.toArray());
             const up = transformDir(invModel, [0, 1, 0]);
-            const side = transformDir(invModel, [1, 0, 0]);
+            const side = transformDir(invModel, m.toward?.toArray() ?? [1, 0, 0]);
             const upLength = Math.hypot(...up);
             const sideLength = Math.hypot(...side);
             this.#build.value.set(c[0], c[1], c[2], m.timeS);

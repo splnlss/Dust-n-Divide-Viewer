@@ -1,5 +1,5 @@
 import { Matrix4, Sprite, SpriteNodeMaterial } from 'three/webgpu';
-import { Fn, If, atan, clamp, dot, float, floatBitsToUint, fract, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, clamp, dot, float, floatBitsToUint, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { crumbleHeights, crumbleMove, crumblePiece, crumbleTimes } from './crumble.js';
 import { CAPTURE_PX } from './surfaceCapture.js';
 
@@ -9,7 +9,6 @@ const PUFF_SHARE = 0.15;
 const SPAWN_STEP_S = 0.05;
 const LANDING_CANDIDATES = 6;
 const MIN_TARGET_ALPHA = 0.25;
-const TAU = Math.PI * 2;
 const FALL_LINEAR = 0.45;
 const DRIFT_FROM = 0.1;
 const PUFF_STRIDE = 60;
@@ -20,19 +19,10 @@ const PUFF_SPREAD_MPS = 1.2;
 const PUFF_OPACITY = 0.1;
 const PUFF_LIGHT = [0.78, 0.58, 0.4];
 
-export const landingTime = Fn(([p, origin, radius, height, startS, endS]) => {
+export const landingTime = Fn(([p, origin, toward, radius, height, startS, endS]) => {
     const d = p.sub(origin);
-    const r = length(vec2(d.x, d.z));
-    const turn = atan(d.z, d.x);
-    const order = clamp(
-        r
-            .div(radius)
-            .mul(0.6)
-            .add(clamp(d.y.div(height), 0, 1).mul(0.4))
-            .add(fract(turn.div(TAU).add(r.div(radius).mul(2))).mul(0.06)),
-        0,
-        1,
-    );
+    const along = dot(vec2(d.x, d.z), toward.xz).div(radius);
+    const order = clamp(clamp(along.mul(0.5).add(0.5), 0, 1).mul(0.85).add(clamp(d.y.div(height), 0, 1).mul(0.15)), 0, 1);
     return mix(startS, endS, order);
 });
 
@@ -57,7 +47,7 @@ export class CrumbleDust extends Sprite {
         this.#renderer = renderer;
         this.#fx = crumble;
         this.#capture = capture;
-        this.#sites = sites.map((site) => ({ ...site, originNode: uniform(site.origin.clone()), modelNode: uniform(new Matrix4().copy(site.source.matrixWorld)) }));
+        this.#sites = sites.map((site) => ({ ...site, originNode: uniform(site.origin.clone()), towardNode: uniform(site.toward.clone()), modelNode: uniform(new Matrix4().copy(site.source.matrixWorld)) }));
         this.sites = sites;
         this.count = count;
         this.frustumCulled = false;
@@ -75,6 +65,7 @@ export class CrumbleDust extends Sprite {
         this.#minFlight.value = minFlightS;
         for (const site of this.#sites) {
             site.originNode.value.copy(site.origin);
+            site.towardNode.value.copy(site.toward);
             site.modelNode.value.copy(site.source.matrixWorld);
         }
         this.#renderer.compute(this.#init);
@@ -164,7 +155,7 @@ export class CrumbleDust extends Sprite {
                         const color = unpackUnorm4x8(floatBitsToUint(splat.w));
                         const near = length(world.xz.sub(site.originNode.xz)).lessThan(site.radius * 0.95);
                         const valid = color.a.greaterThan(MIN_TARGET_ALPHA).and(near);
-                        const landS = landingTime(world, site.originNode, float(site.radius), float(site.height), this.#gatherStart, this.#gatherEnd);
+                        const landS = landingTime(world, site.originNode, site.towardNode, float(site.radius), float(site.height), this.#gatherStart, this.#gatherEnd);
                         If(valid.and(landS.greaterThanEqual(needS)).and(landS.lessThan(soonest.w)), () => {
                             soonest.assign(vec4(world, landS));
                             soonestColor.assign(color);

@@ -33,3 +33,26 @@ export function labelSprite(text, heightM) {
     sprite.scale.set(heightM * aspect, heightM, 1);
     return sprite;
 }
+
+const TITLE_TEXT_PX = 110;
+const TITLE_WIDTH_PX = 2048;
+const TITLE_HEIGHT_PX = 1024;
+
+export const TITLE_ASPECT = TITLE_WIDTH_PX / TITLE_HEIGHT_PX;
+export const TITLE_HEIGHT_EM = TITLE_HEIGHT_PX / TITLE_TEXT_PX;
+
+export function titleTextTexture(text, font = 'serif') {
+    const canvas = document.createElement('canvas');
+    canvas.width = TITLE_WIDTH_PX;
+    canvas.height = TITLE_HEIGHT_PX;
+    const ctx = canvas.getContext('2d');
+    ctx.font = `500 ${TITLE_TEXT_PX}px "${font}", Georgia, "Times New Roman", serif`;
+    ctx.letterSpacing = `${TITLE_TEXT_PX * 0.03}px`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f1e6d8';
+    ctx.fillText(text, TITLE_WIDTH_PX / 2, TITLE_HEIGHT_PX / 2);
+    const texture = new CanvasTexture(canvas);
+    texture.colorSpace = SRGBColorSpace;
+    return texture;
+}

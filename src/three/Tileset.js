@@ -214,7 +214,7 @@ export class Tileset extends Group {
         if (this.#crumbled()) this.#bodies?.stop();
         else this.#bodies?.step();
         const gather = this.#gatherWindow();
-        for (const site of this.dust?.into ?? []) site.splats.materialize = { origin: site.origin, radius: site.radius, height: site.height, startS: gather.startS, endS: gather.endS, timeS: this.#crumbleS };
+        for (const site of this.dust?.into ?? []) site.splats.materialize = { origin: site.origin, toward: site.toward, radius: site.radius, height: site.height, startS: gather.startS, endS: gather.endS, timeS: this.#crumbleS };
         const gathering = this.#dust?.sites.length > 0;
         const doneS = gathering ? gather.endS + ALL_LANDED_AFTER_S : this.dissolveDurationS * ALL_DUST_AT + (this.dust?.lifeS ?? 4) * DUST_FADED_AFTER_LIVES;
         if (this.#crumbleS > doneS) this.#dust?.stop();

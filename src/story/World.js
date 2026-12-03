@@ -1,4 +1,5 @@
 import { Euler, Group, Quaternion, Sphere, Vector3 } from 'three/webgpu';
+import { ModeSwitch } from '../modes.js';
 import { createNode } from './nodes.js';
 import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove } from '../transitions/moves.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
@@ -40,6 +41,11 @@ export class World extends Group {
     #warned = new Set();
     #lastFocus = null;
     #screen = null;
+    #modes;
+    #dioramaNode = null;
+    #space = 0;
+    #spaceTarget = 0;
+    #spaceLook = {};
 
     constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
@@ -47,7 +53,13 @@ export class World extends Group {
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
+        this.#modes = new ModeSwitch(options.diorama);
         this.#build(scene.nodes ?? [], this);
+        const firstLook = this.#nodes.get(this.#sequence[0])?.props.space;
+        if (firstLook) {
+            this.#space = this.#spaceTarget = 1;
+            this.#spaceLook = firstLook;
+        }
     }
 
     async load() {
@@ -126,6 +138,7 @@ export class World extends Group {
         }
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
+        this.#stepDiorama(dtS);
         this.updateMatrixWorld();
         for (const node of this.#nodes.values())
             node.render?.(
@@ -159,6 +172,65 @@ export class World extends Group {
 
     select(node) {
         this.#emit(node.def.id, 'select');
+    }
+
+    get canDiorama() {
+        return this.#modes.progress > 0 || (!this.cameraPose && !!this.#dioramaCandidate());
+    }
+
+    get diorama() {
+        return this.#modes.diorama;
+    }
+
+    get dioramaShare() {
+        return this.#modes.share;
+    }
+
+    get spaceShare() {
+        return Math.max(this.#space, this.#modes.share);
+    }
+
+    get floor() {
+        if (this.#modes.progress > 0) return { y: this.#modes.floorY, gridScale: 1 };
+        return { y: this.#spaceLook.floorY ?? 0, gridScale: this.#spaceLook.gridScale ?? 1 };
+    }
+
+    toggleDiorama(floorY) {
+        if (this.#modes.progress === 0) this.#dioramaNode = this.#dioramaCandidate();
+        const sphere = this.#dioramaNode?.boundingSphere();
+        if (!sphere) return false;
+        this.#modes.toggle({ camera: this.#ctx.camera, center: sphere.center, sceneRadiusM: sphere.radius, floorY });
+        return true;
+    }
+
+    pickDiorama(raycaster) {
+        const gather = this.#modes.diorama ? this.#modes.gather : null;
+        return !!gather && raycaster.ray.intersectsSphere(new Sphere(gather.to, this.#modes.options.radiusM * 1.5));
+    }
+
+    #dioramaCandidate() {
+        const node = this.#nodes.get(this.#nodes.get(this.storyPoint)?.props.diorama);
+        return node?.splats && this.#shown(node) ? node : null;
+    }
+
+    #tintTilesetSkies() {
+        const space = this.#ctx.options.space;
+        if (!space) return;
+        const share = this.spaceShare;
+        const sky = this.#ctx.sky;
+        const mixed = Object.fromEntries(['zenith', 'horizon', 'ground'].map((key) => [key, sky[key].map((v, i) => v + (space[key][i] - v) * share)]));
+        for (const node of this.#nodes.values()) node.tileset?.setSky(mixed);
+    }
+
+    #stepDiorama(dtS) {
+        const spaceStep = dtS / this.#modes.options.durationS;
+        this.#space = this.#spaceTarget > this.#space ? Math.min(this.#spaceTarget, this.#space + spaceStep) : Math.max(this.#spaceTarget, this.#space - spaceStep);
+        this.#modes.update(dtS);
+        this.#ctx.dioramaShare = this.#modes.share;
+        this.#tintTilesetSkies();
+        if (!this.#dioramaNode?.splats) return;
+        this.#dioramaNode.splats.gather = this.#modes.gather;
+        if (this.#modes.progress === 0) this.#dioramaNode = null;
     }
 
     setXR() {
@@ -283,9 +355,13 @@ export class World extends Group {
         this.#timers = [];
         this.#tweens = [];
         if (this.#flights.some((flight) => !flight.object)) this.#releaseCamera = true;
+        for (const flight of this.#flights) if (flight.open) flight.open.splats.gather = null;
         this.#flights = [];
         const previous = this.storyPoint;
         if (previous) this.#emit(previous, 'leave');
+        this.#spaceTarget = point.props.space ? 1 : 0;
+        if (point.props.space) this.#spaceLook = point.props.space;
+        if (!previous) this.#space = this.#spaceTarget;
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
         this.#moveCamera(point);
@@ -366,7 +442,8 @@ export class World extends Group {
     }
 
     #playFlight(node) {
-        const { orbit, flip, durationS } = node.props;
+        const { orbit, flip, open, durationS } = node.props;
+        if (open) return this.#playOpen(node, open, durationS);
         if (orbit) return this.#playOrbit(node, orbit, durationS);
         if (flip) return this.#playFlip(node, flip, durationS);
         if (!node.props.focus) return this.#fly(node, node.path);
@@ -384,6 +461,31 @@ export class World extends Group {
         camera.updateMatrixWorld(true);
         const start = { position: camera.getWorldPosition(new Vector3()), quaternion: camera.getWorldQuaternion(new Quaternion()) };
         this.#fly(node, new OrbitMove({ start, center: this.#bounds(focusNode).center, angleRad: (angleDeg * Math.PI) / 180, durationS: durationS ?? 12 }), null);
+    }
+
+    #playOpen(node, { splat, entry, radiusM = 25 }, durationS = this.#modes.options.durationS) {
+        const site = this.#nodes.get(node.target)?.object;
+        const splatNode = this.#nodes.get(splat);
+        const entryNode = this.#nodes.get(entry);
+        if (!site || !splatNode?.splats || !entryNode) return this.#warnOnce(`Flight ${node.def.id} opens a node that does not exist or has not loaded`);
+        this.updateMatrixWorld(true);
+        const camera = this.#ctx.camera;
+        camera.updateMatrixWorld(true);
+        const eye = camera.getWorldPosition(new Vector3());
+        const dioramaCenter = splatNode.boundingSphere().center;
+        const dioramaScale = site.matrixWorld.getMaxScaleOnAxis();
+        const entryInSite = site.worldToLocal(entryNode.object.getWorldPosition(new Vector3()));
+        const parentScale = site.parent.matrixWorld.getMaxScaleOnAxis();
+        site.scale.setScalar(1 / parentScale);
+        site.updateMatrixWorld(true);
+        const siteWorld = eye.clone().sub(entryInSite.applyQuaternion(site.getWorldQuaternion(new Quaternion())));
+        site.position.copy(site.parent.worldToLocal(siteWorld));
+        this.updateMatrixWorld(true);
+        const scale = site.scale.toArray();
+        this.#fly(node, new FlightPath({ keys: [{ atS: 0, scale }, { atS: durationS, scale }] }), site);
+        const flight = this.#flights.at(-1);
+        flight.open = { splats: splatNode.splats, from: splatNode.boundingSphere().center, to: dioramaCenter, scale: dioramaScale, radiusM };
+        this.#stepFlight(flight, 0);
     }
 
     #playFlip(node, { angleDeg = 180, axis = [1, 0, 0], liftM = 0 }, durationS) {
@@ -458,6 +560,11 @@ export class World extends Group {
         flight.elapsedS += dtS;
         const pose = (flight.pose = flight.path.sample(flight.elapsedS, flight.pose ?? undefined));
         if (pose.fade !== undefined) this.#screenFade().opacity = flight.path.done(flight.elapsedS) ? 0 : pose.fade;
+        if (flight.open) {
+            const { splats, from, to, scale, radiusM } = flight.open;
+            const progress = 1 - Math.min(1, flight.elapsedS / flight.path.durationS);
+            splats.gather = progress > 0 ? { progress, from, to, radiusM, scale, spread: this.#modes.options.spread } : null;
+        }
         if (flight.world) {
             flight.world.object.position.copy(pose.worldPosition);
             flight.world.object.scale.setScalar(pose.worldScale);

@@ -1,14 +1,15 @@
 import { DoubleSide, Group, Mesh, MeshBasicMaterial, PlaneGeometry, SRGBColorSpace, Sphere, SphereGeometry, Sprite, SpriteNodeMaterial, TextureLoader, Vector3 } from 'three/webgpu';
 import { GaussianSplats } from '../three/GaussianSplats.js';
 import { Tileset } from '../three/Tileset.js';
-import { labelSprite, labelTexture } from './labels.js';
+import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, titleTextTexture } from './labels.js';
+import { DustSmudge } from '../three/DustSmudge.js';
 import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 
-const notDrawnYet = new Set(['Model', 'Audio', 'VideoPlane', 'Video3D', 'Light', 'CollisionMap', 'WalkableSurface', 'Trigger']);
-const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw'];
+const notDrawnYet = new Set(['Model', 'Audio', 'VideoPlane', 'Light', 'CollisionMap', 'WalkableSurface', 'Trigger']);
+const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus'];
 
 class NodeBase {
     disposed = false;
@@ -157,22 +158,41 @@ class HotspotNode extends NodeBase {
 class AnnotationNode extends NodeBase {
     constructor(def, ctx) {
         super(def, ctx);
-        const { texture, aspect, heightEm } = labelTexture(this.props.text);
-        const heightM = (this.props.fontSizeM ?? 0.08) * heightEm;
         const onCamera = this.props.placement === 'camera';
-        const options = { map: texture, transparent: true, depthWrite: false, depthTest: !onCamera };
-        const label = (this.props.billboard ?? true) ? new Sprite(new SpriteNodeMaterial(options)) : new Mesh(new PlaneGeometry(1, 1), new MeshBasicMaterial({ ...options, side: DoubleSide }));
-        label.scale.set(heightM * aspect, heightM, 1);
-        if (onCamera) label.renderOrder = 900;
-        this.object.add(label);
-        this.label = label;
+        this.labels = this.props.style === 'dust' ? this.#dust(onCamera) : [this.#label(onCamera)];
+        this.object.add(...this.labels, ...(this.smudge ? [this.smudge] : []));
         this.parent = onCamera ? 'camera' : null;
         this.uniforms = { opacity: this.props.opacity ?? 1 };
     }
 
+    #label(onCamera) {
+        const { texture, aspect, heightEm } = labelTexture(this.props.text);
+        const heightM = (this.props.fontSizeM ?? 0.08) * heightEm;
+        const options = { map: texture, transparent: true, depthWrite: false, depthTest: !onCamera };
+        const label = (this.props.billboard ?? true) ? new Sprite(new SpriteNodeMaterial(options)) : new Mesh(new PlaneGeometry(1, 1), new MeshBasicMaterial({ ...options, side: DoubleSide }));
+        label.scale.set(heightM * aspect, heightM, 1);
+        if (onCamera) label.renderOrder = 900;
+        return label;
+    }
+
+    #dust(onCamera) {
+        const heightM = (this.props.fontSizeM ?? 0.08) * TITLE_HEIGHT_EM;
+        this.smudge = new DustSmudge({ widthM: heightM * TITLE_ASPECT, heightM, depthTest: !onCamera });
+        this.smudge.renderOrder = onCamera ? 1001 : 0;
+        const text = new Mesh(new PlaneGeometry(heightM * TITLE_ASPECT, heightM), new MeshBasicMaterial({ map: titleTextTexture(this.props.text, this.props.font), transparent: true, depthWrite: false, depthTest: !onCamera, side: DoubleSide }));
+        text.position.z = this.props.textOffsetM ?? heightM * 0.08;
+        text.renderOrder = onCamera ? 1002 : 1;
+        return [text];
+    }
+
     render() {
-        this.label.material.opacity = this.uniforms.opacity;
-        this.label.visible = this.uniforms.opacity > 0;
+        for (const label of this.labels) {
+            label.material.opacity = this.uniforms.opacity;
+            label.visible = this.uniforms.opacity > 0;
+        }
+        if (!this.smudge) return;
+        this.smudge.opacity = this.uniforms.opacity;
+        this.smudge.update(performance.now() / 1000);
     }
 }
 
@@ -237,6 +257,9 @@ class EffectNode extends NodeBase {
                 splats.reveal = (u.progress ?? 1) >= 1 ? null : { progress: u.progress ?? 1, center: center.clone() };
             } else if (effect === 'vignette' && splats) {
                 splats.vignette = { center: center.clone(), radius: (u.radiusM ?? 1e6) * scale, feather: (u.featherM ?? 1) * scale };
+            } else if (effect === 'focus' && splats) {
+                const amount = (u.amount ?? 1) * (1 - (this.ctx.dioramaShare ?? 0));
+                splats.focus = amount > 0 ? { matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, driftShare: u.driftShare, driftOpacity: u.driftOpacity, windMps: u.windMps ?? [0, 0, 0], amount } : null;
             } else if (effect === 'disperse' && splats) {
                 const progress = u.progress ?? 0;
                 const gravity = u.gravity ?? 9.8;
@@ -280,6 +303,8 @@ class ParticlesNode extends NodeBase {
                 grainSizeM: p.grainSizeM ?? 0.02,
                 streak: p.streak ?? [1, 1],
                 color: p.color ?? [0.8, 0.7, 0.55],
+                radiusM: p.radiusM ?? 0,
+                soft: p.soft ?? false,
             });
             this.object.add(this.box);
         }
@@ -312,23 +337,27 @@ class ParticlesNode extends NodeBase {
             if (!this.playing) tiles.dust = null;
             return;
         }
-        tiles.dust = { count: this.props.count ?? 10000, windMps: this.props.windMps ?? [0, 0, 0], lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById) };
+        tiles.dust = { count: this.props.count ?? 10000, windMps: this.props.windMps ?? [0, 0, 0], lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById, tiles) };
     }
 
-    #sites(nodeById) {
+    #sites(nodeById, tiles) {
         const ids = this.props.into ?? [];
         const ready = ids.map((id) => nodeById(id)?.splats).filter(Boolean);
         if (this.#into?.length === ready.length && this.#into.every((site, i) => site.splats === ready[i])) {
-            for (const site of this.#into) this.#place(site);
+            for (const site of this.#into) this.#place(site, tiles);
             return this.#into;
         }
-        this.#into = ready.map((splats) => this.#place({ splats, origin: new Vector3() }));
+        this.#into = ready.map((splats) => this.#place({ splats, origin: new Vector3(), toward: new Vector3(1, 0, 0) }, tiles));
         return this.#into;
     }
 
-    #place(site) {
+    #place(site, tiles) {
         const scale = site.splats.parent.matrixWorld.getMaxScaleOnAxis();
         site.splats.parent.getWorldPosition(site.origin);
+        const source = tiles.boundingSphere()?.center;
+        if (source) site.toward.set(site.origin.x - source.x, 0, site.origin.z - source.z);
+        if (site.toward.lengthSq() < 1e-8) site.toward.set(1, 0, 0);
+        site.toward.normalize();
         site.radius = (this.props.gatherRadiusM ?? 22) * scale;
         site.height = (this.props.gatherHeightM ?? 8) * scale;
         return site;
@@ -367,6 +396,25 @@ class DatasetNode extends NodeBase {
     }
 }
 
+class VideoNode extends NodeBase {
+    constructor(def, ctx) {
+        super(def, ctx);
+        if (this.props.src) ctx.warnOnce('Video3D does not play videos yet; it shows a placeholder');
+        const [widthM, heightM] = this.props.sizeM ?? [1.6, 0.9];
+        const screen = new Mesh(new PlaneGeometry(widthM, heightM), new MeshBasicMaterial({ color: 0x6b5440, transparent: true, opacity: 0.85, side: DoubleSide }));
+        const { texture, aspect } = labelTexture(this.props.placeholder ?? '3D video');
+        const labelHeightM = heightM * 0.3;
+        const label = new Mesh(new PlaneGeometry(labelHeightM * aspect, labelHeightM), new MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, side: DoubleSide }));
+        label.position.z = 0.01;
+        this.screen = new Group().add(screen, label);
+        this.object.add(this.screen);
+    }
+
+    render() {
+        this.screen.visible = !(this.ctx.dioramaShare > 0);
+    }
+}
+
 class PlainNode extends NodeBase {
     constructor(def, ctx) {
         super(def, ctx);
@@ -374,7 +422,7 @@ class PlainNode extends NodeBase {
     }
 }
 
-const TYPES = { GaussianSplat: SplatNode, Tileset: TilesetNode, Hotspot: HotspotNode, Annotation: AnnotationNode, ShaderEffect: EffectNode, Particles: ParticlesNode, Flight: FlightNode, Dataset: DatasetNode };
+const TYPES = { GaussianSplat: SplatNode, Tileset: TilesetNode, Hotspot: HotspotNode, Annotation: AnnotationNode, ShaderEffect: EffectNode, Particles: ParticlesNode, Flight: FlightNode, Dataset: DatasetNode, Video3D: VideoNode };
 
 export function createNode(def, ctx) {
     const node = new (TYPES[def.type] ?? PlainNode)(def, ctx);

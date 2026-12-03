@@ -1,5 +1,5 @@
 import { Color, Sprite, SpriteNodeMaterial, Vector2, Vector3 } from 'three/webgpu';
-import { Fn, cameraProjectionMatrix, dot, select, float, hash, instanceIndex, instancedArray, max, modelViewMatrix, mx_noise_vec3, screenSize, smoothstep, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, cameraProjectionMatrix, dot, exp, length, select, float, hash, instanceIndex, instancedArray, max, modelViewMatrix, mx_noise_vec3, screenSize, smoothstep, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 
 const MIN_PIXELS = 2;
 
@@ -14,20 +14,22 @@ export class BoxParticles extends Sprite {
     #streak = uniform(new Vector2(1, 1));
     #color = uniform(new Color(1, 1, 1));
     #opacity = uniform(1);
+    #radius = uniform(0);
     #init;
     #step;
     #started = false;
 
-    constructor(renderer, { count = 10000, sizeM = [10, 10, 10], windMps = [0, -1, 0], turbulenceMps = 0.3, grainSizeM = 0.03, streak = [1, 1], color = [1, 1, 1], opacity = 1 } = {}) {
+    constructor(renderer, { count = 10000, sizeM = [10, 10, 10], windMps = [0, -1, 0], turbulenceMps = 0.3, grainSizeM = 0.03, streak = [1, 1], color = [1, 1, 1], opacity = 1, radiusM = 0, soft = false } = {}) {
         super(new SpriteNodeMaterial({ transparent: true, depthWrite: false }));
         this.#renderer = renderer;
         this.count = count;
         this.frustumCulled = false;
-        this.set({ sizeM, windMps, turbulenceMps, grainSizeM, streak, color, opacity });
-        this.#build(count);
+        this.set({ sizeM, windMps, turbulenceMps, grainSizeM, streak, color, opacity, radiusM });
+        this.#build(count, soft);
     }
 
-    set({ sizeM, windMps, turbulenceMps, grainSizeM, streak, color, opacity } = {}) {
+    set({ sizeM, windMps, turbulenceMps, grainSizeM, streak, color, opacity, radiusM } = {}) {
+        if (radiusM !== undefined) this.#radius.value = radiusM;
         if (sizeM) this.#size.value.fromArray(sizeM);
         if (windMps) this.#wind.value.fromArray(windMps);
         if (turbulenceMps !== undefined) this.#turbulence.value = turbulenceMps;
@@ -63,7 +65,7 @@ export class BoxParticles extends Sprite {
         this.material.dispose();
     }
 
-    #build(count) {
+    #build(count, softGrains) {
         const pos = instancedArray(count, 'vec4');
         const seed = (k) => hash(float(instanceIndex).mul(11).add(k));
         const half = this.#size.mul(0.5);
@@ -91,7 +93,10 @@ export class BoxParticles extends Sprite {
         const toEdge = half.sub(particle.xyz.abs()).div(half.max(1e-3));
         const edgeFade = smoothstep(0, 0.15, toEdge.x.min(toEdge.y).min(toEdge.z));
         const disc = uv().mul(2).sub(1);
-        const soft = float(1).sub(smoothstep(0, 1, dot(disc, disc)));
+        const soft = softGrains ? exp(dot(disc, disc).mul(-4)).sub(0.0183).max(0) : float(1).sub(smoothstep(0, 1, dot(disc, disc)));
+        const radius = this.#radius.max(1e-3);
+        const inDome = length(vec3(particle.x, particle.y.add(half.y).mul(radius.div(this.#size.y)), particle.z)).div(radius);
+        const domeFade = select(this.#radius.greaterThan(0), float(1).sub(smoothstep(0.15, 1, inDome)), float(1));
         const grain = this.#grain.mul(float(0.6).add(particle.w.mul(0.8)));
         const depth = modelViewMatrix.mul(vec4(particle.xyz, 1)).z.negate().max(1e-3);
         const metresPerPixel = depth.div(cameraProjectionMatrix.element(1).element(1).mul(screenSize.y).mul(0.5));
@@ -101,6 +106,6 @@ export class BoxParticles extends Sprite {
         material.positionNode = particle.xyz;
         material.scaleNode = vec2(drawn, drawn).mul(this.#streak);
         material.colorNode = vec4(this.#color, 1);
-        material.opacityNode = soft.mul(edgeFade).mul(coverage.mul(coverage)).mul(this.#opacity);
+        material.opacityNode = soft.mul(edgeFade).mul(domeFade).mul(coverage.mul(coverage)).mul(this.#opacity);
     }
 }

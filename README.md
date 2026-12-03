@@ -91,7 +91,8 @@ setting it back to 0 makes the tileset whole again.
 With `into`, a list of `{ splats, origin, radius, height }` (world space), every grain is drawn into one of those splats from the
 moment it is released: it picks one of the splat's own Gaussians as its landing spot, spirals down a funnel over the splat's
 `origin` and lands as that Gaussian appears. The splat is built point by point through its `materialize` effect, which the
-tileset drives so grains and Gaussians share one landing time per point. `GaussianSplats.prepare(camera)` decodes a hidden
+tileset drives so grains and Gaussians share one landing time per point. A splat builds from its side nearest the tileset
+to its far side, and from the ground up. `GaussianSplats.prepare(camera)` decodes a hidden
 splat's coarsest level, which the grains need to aim at it. A haze of large, faint puffs rides along with every 60th grain and billows out as it falls, so the
 streams read as a dust cloud without simulating anything extra.
 
@@ -171,6 +172,23 @@ world.start();
 // input: world.next(), world.back(), world.select(world.pick(raycaster))
 ```
 
+A story point with `props.diorama` naming a `GaussianSplat` node offers diorama mode there: while `world.canDiorama`,
+`world.toggleDiorama(floorY)` pulls that splat into a model in front of the camera (`options.diorama`, as in the demo)
+and back, and `world.pickDiorama(raycaster)` tells whether a ray hits the model. `world.dioramaShare` (0–1) is for the
+app's own background and floor grid. A `focus` `ShaderEffect` on a splat is a zone of interest: the effect node's
+position, rotation and scale are the ellipsoid's centre, orientation and radii, so `transform` moves it, and its
+uniforms are `amount`, `feather`, `outsideOpacity`, `driftShare`, `driftOpacity` and `windMps`; it fades out in diorama
+mode. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
+sky to dark space and in the dot grid, `world.floor` says where the grid lies and how much to scale it, and tilesets fade
+into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
+small, as a diorama, into the full-size scene around the camera: the group is scaled to full size and placed so the
+`entry` node is where the camera is, and the `gather` blend runs backwards from the diorama over `durationS`; it never
+moves the camera; `radiusM` is the share of the scene that unfolds. An `Annotation` with
+`style: "dust"` is a title: its text, in the `font` family the app loads before the story starts, floats `textOffsetM`
+in front of a dust smudge (`src/three/DustSmudge.js`), a shader whose edge billows and sheds specks that drift away;
+placed in the world it floats there in VR too. `Video3D` draws a placeholder plane of `sizeM` with its `placeholder` text, hidden in diorama mode; it does not
+play videos yet.
+
 ## Transitions
 
 `src/transitions/` holds the transitions as plain modules, so the App and the Editor play them the same way:
@@ -182,7 +200,8 @@ world.start();
   - `FlipMove`: turns a node over around a pivot.
   - `FadeCut`: fades out, cuts to a pose and fades back in.
 - `ScreenFade.js`: a camera-locked quad for fading to a colour and closing an iris; it works the same in VR.
-- `BoxParticles.js`: snow, rain, air dust and wind streaks, wrapping inside a box on the GPU.
+- `BoxParticles.js`: snow, rain, air dust and wind streaks, wrapping inside a box on the GPU. With `radiusM` the particles fill a
+  dome of that radius over the box's floor and fade out towards its rim; `soft` draws them as soft round flakes.
 - `LineReveal.js`: polylines drawn on by `progress`, with a bright head, for rivers.
 
 The splat and tileset classes carry the shader side:
