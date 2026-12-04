@@ -2,6 +2,7 @@ import { invert, mat4, multiply, transformPoint } from '../math.js';
 import { GATHER_WGSL } from './gather.js';
 const BYTES_PER_SPLAT = 32;
 const BYTES_PER_DRAW = 12;
+const DECODE_PARAMS_BYTES = 48 + 256 * 16;
 const DRAW_BATCH = 1 << 16;
 const QUAD_INDICES = [0, 1, 2, 2, 1, 3];
 const VIEW_STRIDE = 256;
@@ -103,6 +104,7 @@ export class SplatRenderer {
     scatterGroup;
     renderGroup;
     pendingDecodes = [];
+    decodeSlots = [];
     pendingIntervals = null;
     numActive = 0;
     boundsMin = [-1, -1, -1];
@@ -373,6 +375,7 @@ export class SplatRenderer {
             if (value instanceof GPUBuffer || value instanceof GPUTexture || value instanceof GPUQuerySet) value.destroy();
         }
         this.underlayDepth?.texture.destroy();
+        for (const slot of this.decodeSlots.splice(0)) for (const value of [slot.params, ...slot.textures]) value.destroy();
         for (const pick of this.pickRequests.splice(0)) pick.resolve(null);
     }
     hitTest(ray) {
@@ -487,19 +490,30 @@ export class SplatRenderer {
     get activeSplats() {
         return this.numActive;
     }
-    encodeDecodes(encoder, trash) {
+    decodeSlot(index) {
+        this.decodeSlots[index] ??= { textures: [], params: this.device.createBuffer({ label: 'decode params', size: DECODE_PARAMS_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) };
+        return this.decodeSlots[index];
+    }
+    decodeTexture(slot, k, width, height) {
+        const old = slot.textures[k];
+        if (old && old.width >= width && old.height >= height) return old;
+        old?.destroy();
+        slot.textures[k] = this.device.createTexture({ label: 'decode source', size: [Math.max(width, old?.width ?? 0), Math.max(height, old?.height ?? 0)], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+        return slot.textures[k];
+    }
+    encodeDecodes(encoder) {
         const d = this.device;
-        for (const { src, base } of this.pendingDecodes) {
-            const upload = (bmp) => {
+        for (const [index, { src, base }] of this.pendingDecodes.entries()) {
+            const slot = this.decodeSlot(index);
+            const upload = (bmp, k) => {
                 if (!bmp) return this.dummyTex;
-                const t = d.createTexture({ size: [bmp.width, bmp.height], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+                const t = this.decodeTexture(slot, k, bmp.width, bmp.height);
                 d.queue.copyExternalImageToTexture({ source: bmp }, { texture: t, premultipliedAlpha: false }, [bmp.width, bmp.height]);
                 bmp.close();
-                trash.push(t);
                 return t;
             };
             const textures = [src.meansL, src.meansU, src.scales, src.quats, src.sh0].map(upload);
-            const params = new ArrayBuffer(48 + 256 * 16);
+            const params = new ArrayBuffer(DECODE_PARAMS_BYTES);
             const f = new Float32Array(params);
             const u = new Uint32Array(params);
             f.set(src.mins, 0);
@@ -512,9 +526,8 @@ export class SplatRenderer {
                 f[12 + i * 4] = src.scalesCodebook[i] ?? 0;
                 f[12 + i * 4 + 1] = src.sh0Codebook[i] ?? 0;
             }
-            const ub = d.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+            const ub = slot.params;
             d.queue.writeBuffer(ub, 0, params);
-            trash.push(ub);
             const bg = d.createBindGroup({
                 layout: this.decodePipeline.getBindGroupLayout(0),
                 entries: [{ binding: 0, resource: { buffer: ub } }, ...textures.map((t, i) => ({ binding: i + 1, resource: t.createView() })), { binding: 6, resource: { buffer: this.splatA } }, { binding: 7, resource: { buffer: this.splatB } }],
@@ -685,9 +698,8 @@ export class SplatRenderer {
             }
             overlayCount = this.writeOverlay(frame);
         }
-        const trash = [];
         const encoder = d.createCommandEncoder();
-        this.encodeDecodes(encoder, trash);
+        this.encodeDecodes(encoder);
         this.encodeExpand(encoder);
         let pickRequest = frame.pick?.active ? frame.pick : null;
         if (!pickRequest && !this.pickPending && this.pickRequests.length > 0) {
@@ -828,7 +840,6 @@ export class SplatRenderer {
                 },
             );
         }
-        for (const t of trash) t.destroy();
         if (readStats) {
             this.statsPending = true;
             this.statsBuf.mapAsync(GPUMapMode.READ).then(

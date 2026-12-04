@@ -3,6 +3,7 @@ import { ModeSwitch } from '../modes.js';
 import { createNode } from './nodes.js';
 import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove } from '../transitions/moves.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
+import { windSpeed } from './gusts.js';
 
 const RAD_TO_DEG = 180 / Math.PI;
 
@@ -14,6 +15,7 @@ export const STORY_DEFAULTS = {
     linkColor: 0xffc966,
     linkHoverColor: 0xffffff,
     linkLabelHeight: 0.16,
+    eyeHeight: 1.6,
     sky: { zenith: [0.24, 0.45, 0.78], horizon: [0.72, 0.83, 0.93], ground: [0.38, 0.38, 0.36] },
 };
 
@@ -22,6 +24,10 @@ export function defaultAssetUrl(story, path) {
 }
 const FRAME_PITCH_RAD = 25 / RAD_TO_DEG;
 const WARM_LIMIT_MS = 8000;
+const WIND_CHANGE_S = 3;
+const GUSTS_HZ = 0.15;
+
+const windAt = ({ direction = [1, 0, 0], minMps = 0, maxMps = minMps, gustsHz = GUSTS_HZ } = {}) => ({ direction: new Vector3().fromArray(direction).normalize(), minMps, maxMps, gustsHz });
 
 export class World extends Group {
     cameraPose = null;
@@ -48,10 +54,11 @@ export class World extends Group {
     #space = 0;
     #spaceTarget = 0;
     #spaceLook = {};
+    #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
     constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
-        this.#ctx = { renderer, story, camera, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message) };
+        this.#ctx = { renderer, story, camera, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
@@ -64,7 +71,7 @@ export class World extends Group {
         }
     }
 
-    async load() {
+    async load({ onProgress = () => {} } = {}) {
         this.updateMatrixWorld(true);
         const shown = [];
         for (const node of this.#nodes.values()) {
@@ -72,8 +79,12 @@ export class World extends Group {
             if (this.#shown(node)) shown.push(this.#ensureLoaded(node));
             else if (node.props.preload) this.#ensureLoaded(node);
         }
-        await Promise.all(shown);
+        const steps = shown.length + 1;
+        let done = 0;
+        onProgress(0);
+        await Promise.all(shown.map((loading) => loading.then(() => onProgress(++done / steps))));
         await this.#warmTilesets();
+        onProgress(1);
     }
 
     async #warmTilesets() {
@@ -106,6 +117,14 @@ export class World extends Group {
         if (this.#current <= 0) return false;
         this.#goToStoryPoint(this.#sequence[this.#current - 1]);
         return true;
+    }
+
+    goToStoryPoint(id) {
+        this.#goToStoryPoint(id);
+    }
+
+    get steps() {
+        return this.#sequence.map((id) => ({ id, title: this.#nodes.get(id)?.props.title ?? id }));
     }
 
     emit(id, event) {
@@ -141,7 +160,9 @@ export class World extends Group {
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
         this.#stepDiorama(dtS);
+        this.#stepWind(dtS);
         this.updateMatrixWorld();
+        this.#stepTriggers(camera);
         for (const node of this.#nodes.values())
             node.render?.(
                 (id) => this.#nodes.get(id),
@@ -150,6 +171,22 @@ export class World extends Group {
         for (const node of this.#nodes.values()) {
             if (node.update && this.#shown(node)) node.update(camera);
             else if (node.prepare && node.props.preload) node.prepare(camera);
+        }
+    }
+
+    #stepTriggers(camera) {
+        // the WebXR camera has no parent, so getWorldPosition would recompute its world matrix without the rig
+        const feet = new Vector3().setFromMatrixPosition(camera.matrixWorld);
+        feet.y -= this.#ctx.options.eyeHeight;
+        for (const node of this.#nodes.values()) {
+            if (node.def.type !== 'Trigger') continue;
+            const active = this.#shown(node) && this.#modes.progress === 0;
+            const inside = active && node.contains(feet);
+            if (inside === node.inside) continue;
+            node.inside = inside;
+            if (inside && node.props.once && node.fired) continue;
+            if (inside) node.fired = true;
+            this.#emit(node.def.id, inside ? 'enter' : 'exit');
         }
     }
 
@@ -182,6 +219,23 @@ export class World extends Group {
 
     get diorama() {
         return this.#modes.diorama;
+    }
+
+    get windSpeedMps() {
+        return this.#wind.speedMps;
+    }
+
+    #stepWind(dtS) {
+        const { from, to, now } = this.#wind;
+        const wind = this.#wind;
+        wind.elapsedS += dtS;
+        const t = wind.durationS > 0 ? Math.min(wind.elapsedS / wind.durationS, 1) : 1;
+        const eased = t * t * (3 - 2 * t);
+        now.direction.lerpVectors(from.direction, to.direction, eased).normalize();
+        for (const key of ['minMps', 'maxMps', 'gustsHz']) now[key] = from[key] + (to[key] - from[key]) * eased;
+        wind.phase += dtS * now.gustsHz;
+        wind.speedMps = windSpeed(now, wind.phase);
+        this.#ctx.windMps = now.direction.clone().multiplyScalar(wind.speedMps).toArray();
     }
 
     get dioramaShare() {
@@ -372,6 +426,11 @@ export class World extends Group {
         this.#spaceTarget = point.props.space ? 1 : 0;
         if (point.props.space) this.#spaceLook = point.props.space;
         if (!previous) this.#space = this.#spaceTarget;
+        const wind = this.#wind;
+        wind.to = windAt(point.props.wind);
+        wind.from = previous ? { ...wind.now, direction: wind.now.direction.clone() } : wind.to;
+        wind.elapsedS = 0;
+        wind.durationS = point.props.windChangeS ?? WIND_CHANGE_S;
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
         this.#point = id;

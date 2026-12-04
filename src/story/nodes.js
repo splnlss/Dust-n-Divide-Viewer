@@ -1,14 +1,19 @@
-import { DoubleSide, Group, Mesh, MeshBasicMaterial, PlaneGeometry, SRGBColorSpace, Sphere, SphereGeometry, Sprite, SpriteNodeMaterial, TextureLoader, Vector3 } from 'three/webgpu';
+import { CircleGeometry, DoubleSide, Group, Mesh, MeshBasicMaterial, PlaneGeometry, RingGeometry, SRGBColorSpace, Sphere, SphereGeometry, Sprite, SpriteNodeMaterial, TextureLoader, Vector3 } from 'three/webgpu';
 import { GaussianSplats } from '../three/GaussianSplats.js';
 import { Tileset } from '../three/Tileset.js';
 import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, titleTextTexture } from './labels.js';
 import { DustSmudge } from '../three/DustSmudge.js';
+import { VideoRelief } from '../three/VideoRelief.js';
 import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 
-const notDrawnYet = new Set(['Model', 'Audio', 'VideoPlane', 'Light', 'CollisionMap', 'WalkableSurface', 'Trigger']);
+const notDrawnYet = new Set(['Model', 'Audio', 'VideoPlane', 'Light', 'CollisionMap', 'WalkableSurface']);
+const RING_LINE_M = 0.04;
+const RING_LIFT_M = 0.01;
+const POOL_PER_BUDGET = 2;
+const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
 const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus'];
 
 class NodeBase {
@@ -46,7 +51,7 @@ class SplatNode extends NodeBase {
     }
 
     async load() {
-        const splats = new GaussianSplats(this.ctx.renderer, { budget: this.#budget(), maxBudget: this.maxBudget, finestLod: this.finestLod });
+        const splats = new GaussianSplats(this.ctx.renderer, { budget: this.#budget(), maxBudget: this.maxBudget, capacity: this.maxBudget * POOL_PER_BUDGET, finestLod: this.finestLod });
         try {
             await splats.load(this.ctx.assetUrl(this.props.src));
         } catch (err) {
@@ -260,11 +265,11 @@ class EffectNode extends NodeBase {
                 splats.vignette = { center: center.clone(), radius: (u.radiusM ?? 1e6) * scale, feather: (u.featherM ?? 1) * scale };
             } else if (effect === 'focus' && splats) {
                 const amount = (u.amount ?? 1) * (1 - (this.ctx.dioramaShare ?? 0));
-                splats.focus = amount > 0 ? { matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, driftShare: u.driftShare, driftOpacity: u.driftOpacity, windMps: u.windMps ?? [0, 0, 0], amount } : null;
+                splats.focus = amount > 0 ? { matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, driftShare: u.driftShare, driftOpacity: u.driftOpacity, outsideDust: u.outsideDust, everywhere: u.everywhere, windMps: withSceneWind(u.windMps ?? [0, 0, 0], this.ctx), amount } : null;
             } else if (effect === 'disperse' && splats) {
                 const progress = u.progress ?? 0;
                 const gravity = u.gravity ?? 9.8;
-                splats.disperse = progress > 0 ? { origin: center.clone(), radius: (u.radiusM ?? 25) * scale, progress, durationS: this.props.durationS ?? 4, wind: new Vector3().fromArray(u.windMps ?? [0, 0, 0]), gravity, mode: gravity > 0 ? 'crumble' : 'wind' } : null;
+                splats.disperse = progress > 0 ? { origin: center.clone(), radius: (u.radiusM ?? 25) * scale, progress, durationS: this.props.durationS ?? 4, wind: new Vector3().fromArray(withSceneWind(u.windMps ?? [0, 0, 0], this.ctx)), gravity, mode: gravity > 0 ? 'crumble' : 'wind' } : null;
             } else if (effect === 'grade' && (tiles || splats)) {
                 const tint = u.tint ?? [1, 1, 1];
                 const exposure = u.exposure ?? 1;
@@ -327,6 +332,7 @@ class ParticlesNode extends NodeBase {
         if (this.box) {
             this.box.visible = this.playing && this.uniforms.opacity > 0;
             this.box.opacity = this.uniforms.opacity;
+            this.box.set({ windMps: withSceneWind(this.props.windMps ?? [0, -1, 0], this.ctx) });
             if (shown(this)) this.box.step(dtS);
             return;
         }
@@ -338,7 +344,7 @@ class ParticlesNode extends NodeBase {
             if (!this.playing) tiles.dust = null;
             return;
         }
-        tiles.dust = { count: this.props.count ?? 10000, windMps: this.props.windMps ?? [0, 0, 0], lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById, tiles) };
+        tiles.dust = { count: this.props.count ?? 10000, windMps: withSceneWind(this.props.windMps ?? [0, 0, 0], this.ctx), lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById, tiles) };
     }
 
     #sites(nodeById, tiles) {
@@ -398,22 +404,84 @@ class DatasetNode extends NodeBase {
 }
 
 class VideoNode extends NodeBase {
+    relief = null;
+    #playing = false;
+
     constructor(def, ctx) {
         super(def, ctx);
-        if (this.props.src) ctx.warnOnce('Video3D does not play videos yet; it shows a placeholder');
+        this.screen = this.props.src ? new Group() : this.#placeholder();
+        this.object.add(this.screen);
+    }
+
+    async load() {
+        if (!this.props.src) return;
+        const relief = await VideoRelief.load(this.ctx.assetUrl(this.props.src), { squash: this.props.squash, tearM: this.props.tearM, loop: this.props.loop ?? true });
+        if (this.disposed) return relief.dispose();
+        this.relief = relief;
+        this.screen.add(relief);
+        if (this.#playing) relief.play();
+    }
+
+    play() {
+        this.#playing = true;
+        this.relief?.play();
+    }
+
+    stop() {
+        this.#playing = false;
+        this.relief?.pause();
+    }
+
+    render() {
+        this.screen.visible = !(this.ctx.dioramaShare > 0);
+    }
+
+    dispose() {
+        this.relief?.dispose();
+        super.dispose();
+    }
+
+    #placeholder() {
         const [widthM, heightM] = this.props.sizeM ?? [1.6, 0.9];
         const screen = new Mesh(new PlaneGeometry(widthM, heightM), new MeshBasicMaterial({ color: 0x6b5440, transparent: true, opacity: 0.85, side: DoubleSide }));
         const { texture, aspect } = labelTexture(this.props.placeholder ?? '3D video');
         const labelHeightM = heightM * 0.3;
         const label = new Mesh(new PlaneGeometry(labelHeightM * aspect, labelHeightM), new MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, side: DoubleSide }));
         label.position.z = 0.01;
-        this.screen = new Group().add(screen, label);
-        this.object.add(this.screen);
+        return new Group().add(screen, label);
+    }
+}
+
+class TriggerNode extends NodeBase {
+    inside = false;
+    fired = false;
+    ring = null;
+    #local = new Vector3();
+
+    constructor(def, ctx) {
+        super(def, ctx);
+        if (this.props.look === 'ring' && this.props.shape === 'sphere') {
+            this.ring = groundRing(this.props.radiusM, ctx.options.linkColor);
+            this.object.add(this.ring);
+        }
     }
 
-    render() {
-        this.screen.visible = !(this.ctx.dioramaShare > 0);
+    contains(worldPoint) {
+        const p = this.object.worldToLocal(this.#local.copy(worldPoint));
+        if (this.ring) return Math.hypot(p.x, p.z) <= this.props.radiusM;
+        if (this.props.shape === 'sphere') return p.length() <= this.props.radiusM;
+        const [x, y, z] = this.props.sizeM;
+        return Math.abs(p.x) <= x / 2 && Math.abs(p.y) <= y / 2 && Math.abs(p.z) <= z / 2;
     }
+}
+
+function groundRing(radiusM, color) {
+    const line = new Mesh(new RingGeometry(Math.max(0, radiusM - RING_LINE_M), radiusM, 96), new MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false, side: DoubleSide }));
+    const fill = new Mesh(new CircleGeometry(radiusM, 96), new MeshBasicMaterial({ color, transparent: true, opacity: 0.12, depthWrite: false, side: DoubleSide }));
+    const ring = new Group().add(fill, line);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = RING_LIFT_M;
+    return ring;
 }
 
 class PlainNode extends NodeBase {
@@ -423,7 +491,7 @@ class PlainNode extends NodeBase {
     }
 }
 
-const TYPES = { GaussianSplat: SplatNode, Tileset: TilesetNode, Hotspot: HotspotNode, Annotation: AnnotationNode, ShaderEffect: EffectNode, Particles: ParticlesNode, Flight: FlightNode, Dataset: DatasetNode, Video3D: VideoNode };
+const TYPES = { GaussianSplat: SplatNode, Tileset: TilesetNode, Hotspot: HotspotNode, Annotation: AnnotationNode, ShaderEffect: EffectNode, Particles: ParticlesNode, Flight: FlightNode, Dataset: DatasetNode, Video3D: VideoNode, Trigger: TriggerNode };
 
 export function createNode(def, ctx) {
     const node = new (TYPES[def.type] ?? PlainNode)(def, ctx);

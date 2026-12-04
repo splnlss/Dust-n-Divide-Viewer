@@ -98,12 +98,14 @@ streams read as a dust cloud without simulating anything extra.
 
 `GaussianSplats` has three effects of its own: `reveal = { progress, center }` grows the splats in from `center`,
 `vignette = { center, radius, feather }` fades them out beyond `radius` metres, and
-`focus = { matrix, feather, outsideOpacity, dustColor, driftShare, driftOpacity, windMps, amount }` marks a zone of
+`focus = { matrix, feather, outsideOpacity, outsideDust, everywhere, dustColor, driftShare, driftOpacity, windMps, amount }` marks a zone of
 interest (`amount` 0–1 blends it in, default 1): `matrix` (world) turns a unit sphere into an ellipsoid, splats inside keep their colours, and splats outside
 turn to dust: `dustColor` (sRGB, default [0.66, 0.56, 0.44]) shaded a little by their own brightness, at `outsideOpacity`
 (default 0.1), blending over `feather` (a share of the radius, default 0.15). A `driftShare` of the dust (default 0.08)
 blows downwind with `windMps` (world, m/s) for a few seconds at half size and up to `driftOpacity` (default 0.5), fades
-out and comes back home to go again after a pause; with no wind it stays put. They move in the vertex shader, so the sort
+out and comes back home to go again after a pause; with no wind it stays put. `outsideDust` (0–1, default 1) is how
+far the outside turns dust colour, while drifting splats always do, and `everywhere` (0–1, default 0) counts the whole
+splat as outside, so with `outsideOpacity` 1 and `outsideDust` 0 the scene looks whole while some of it blows away. They move in the vertex shader, so the sort
 still uses their home places.
 `gather = { progress, from, to, radiusM, scale, spread }` pulls the splats into a model: `from` (world) moves to `to`
 (world) first and everything within `radiusM` follows by distance, `spread` setting how far behind the edges trail, while
@@ -166,18 +168,29 @@ import { World } from '@splnlss/dust-n-divide-viewer/story/World.js';
 
 const world = new World({ renderer, story, scene, camera, onNavigate: (slug, entry) => {}, options: { budget: 1_000_000 } });
 three.add(world);
-await world.load();
+await world.load({ onProgress: (share) => {} });
 world.start();
 // every frame: world.update(dtS, camera); apply world.cameraPose to the camera while it is set
-// input: world.next(), world.back(), world.select(world.pick(raycaster))
+// input: world.next(), world.back(), world.goToStoryPoint(id), world.select(world.pick(raycaster)); world.steps lists the sequence
 ```
+
+Each `GaussianSplat` node keeps GPU room for twice its largest draw budget (the higher of `options.budget`,
+`options.xrBudget` and its own `props.budget`), not the standalone viewer's fixed pool, so a story with several splats
+fits in Firefox and on a Quest.
+
+A story point's `props.wind = { direction, minMps, maxMps, gustsHz }` is the scene wind there: it blows along
+`direction` and gusts between `minMps` and `maxMps`, a few times a minute by default (`gustsHz` 0.15), and eases in from
+the last story point's wind over `props.windChangeS` (3 s by default); a story point without it is calm. The gusting
+speed is added along that direction to the `windMps` of every `Particles` node and of the `focus` and `disperse`
+effects, and `world.windSpeedMps` gives it, e.g. for a wind sound. `src/story/gusts.js` makes the gusts.
 
 A story point with `props.diorama` naming a `GaussianSplat` node offers diorama mode there: while `world.canDiorama`,
 `world.toggleDiorama(floorY)` pulls that splat into a model in front of the camera (`options.diorama`, as in the demo)
 and back, and `world.pickDiorama(raycaster)` tells whether a ray hits the model. `world.dioramaShare` (0–1) is for the
 app's own background and floor grid. A `focus` `ShaderEffect` on a splat is a zone of interest: the effect node's
 position, rotation and scale are the ellipsoid's centre, orientation and radii, so `transform` moves it, and its
-uniforms are `amount`, `feather`, `outsideOpacity`, `driftShare`, `driftOpacity` and `windMps`; it fades out in diorama
+uniforms are `amount`, `feather`, `outsideOpacity`, `outsideDust`, `everywhere`, `driftShare`, `driftOpacity` and
+`windMps`; it fades out in diorama
 mode. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
 sky to dark space and in the dot grid, `world.floor` says where the grid lies (`y` is null without `floorY`, for the
 viewer's own floor) and how much to scale it, and tilesets fade into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
@@ -189,8 +202,16 @@ Diorama mode afterwards shrinks the scene back to the spot and scale it opened f
 or `scene` on the story point for rules to show or hide the rest of the model. An `Annotation` with
 `style: "dust"` is a title: its text, in the `font` family the app loads before the story starts, floats `textOffsetM`
 in front of a dust smudge (`src/three/DustSmudge.js`), a shader whose edge slowly billows;
-placed in the world it floats there in VR too. `Video3D` draws a placeholder plane of `sizeM` with its `placeholder` text, hidden in diorama mode; it does not
-play videos yet.
+placed in the world it floats there in VR too. `Video3D` with `src` naming a packed relief video's JSON (colour, matte and depth in one H.264 file, as made in the
+dust-divide repo) plays filmed people as a moving 3D surface (`src/three/VideoRelief.js`): each pixel sits on its
+camera ray at its depth, `squash` (0.35) compresses that depth around the people's centre, and triangles that jump more
+than `tearM` (0.08) or fall outside the matte are dropped. The node's origin is the people's median point; `play` and
+`stop` start and pause it, and it loops unless `loop` is false. Without `src` it draws a placeholder plane of `sizeM` with
+its `placeholder` text. Either way it is hidden in diorama mode. A `Trigger` (`shape` `sphere` with `radiusM`, or `box` with
+`sizeM`) fires `enter` when the viewer's feet (the eye less `options.eyeHeight`) come inside it and `exit` when they
+leave, only while it is shown and not in diorama mode, and with `once` only the first time; `look: "ring"` turns a
+sphere into a circle of `radiusM` lying flat at its centre, so put that on the ground, and the viewer is inside while over it at any
+height.
 
 ## Transitions
 

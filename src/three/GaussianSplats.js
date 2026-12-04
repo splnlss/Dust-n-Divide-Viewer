@@ -46,7 +46,7 @@ export async function createWebGPURenderer(parameters = {}) {
 
 const splatVertex = (maxR2, alphaCut, antialiased) =>
     wgslFn(`
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -75,10 +75,11 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   var inFocus = 1.0;
   var focusAlpha = 1.0;
   var driftSize = 1.0;
+  var drifting = 0.0;
   if (focusDust.w > 0.0) {
     let reach = length((focus * vec4f(a.xyz, 1.0)).xyz);
     let featherEdge = 1.0 + max(focusLook.x, 1e-4);
-    inFocus = 1.0 - smoothstep(1.0, featherEdge, reach);
+    inFocus = (1.0 - smoothstep(1.0, featherEdge, reach)) * (1.0 - focusOutside.y);
     focusAlpha = mix(focusLook.y, 1.0, inFocus);
     let seed = fract(sin(dot(a.xyz, vec3f(93.989, 67.345, 21.427))) * 24634.6345);
     let windSpeed = length(focusWind.xyz);
@@ -95,6 +96,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
         center += (focusWind.xyz * t + side * sway) * focusDust.w;
         focusAlpha = focusLook.w * arc + focusLook.y * (1.0 - smoothstep(0.0, 0.15, u));
         driftSize = mix(1.0, DRIFT_SIZE, smoothstep(0.0, 0.15, u));
+        drifting = smoothstep(0.0, 0.15, u) * focusDust.w;
       } else {
         focusAlpha = focusLook.y * smoothstep(0.0, min(restS, 2.0), t - moveS);
       }
@@ -176,7 +178,8 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let linear = select(pow((col.rgb + 0.055) / 1.055, vec3f(2.4)), col.rgb / 12.92, col.rgb <= vec3f(0.04045)) * grade.rgb * grade.w;
   let dusty = focusDust.rgb * (0.7 + 0.6 * sqrt(dot(linear, vec3f(0.2126, 0.7152, 0.0722))));
   let fogged = select(0.0, clamp((length(vp) - fogRange.x) / max(fogRange.y - fogRange.x, 1e-4), 0.0, 1.0), fogColor.w > 0.5);
-  let shown = mix(mix(dusty, linear, inFocus), fogColor.rgb, fogged);
+  let dustiness = max((1.0 - inFocus) * focusOutside.x, drifting);
+  let shown = mix(mix(linear, dusty, dustiness), fogColor.rgb, fogged);
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
   return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(shown, col.a), vec4f(0.0));
 }`, [gatherFn]);
@@ -225,6 +228,7 @@ export class GaussianSplats extends Mesh {
     #focusLook = uniform(new Vector4());
     #focusDust = uniform(new Vector4());
     #focusWind = uniform(new Vector4());
+    #focusOutside = uniform(new Vector4(1, 0, 0, 0));
     #dustColor = new Color();
     #fogColor = uniform(new Vector4());
     #fogRange = uniform(new Vector4());
@@ -338,6 +342,7 @@ export class GaussianSplats extends Mesh {
             focusLook: this.#focusLook,
             focusDust: this.#focusDust,
             focusWind: this.#focusWind,
+            focusOutside: this.#focusOutside,
             fogColor: this.#fogColor,
             fogRange: this.#fogRange,
             gatherFrom: this.#gatherFrom,
@@ -463,6 +468,7 @@ export class GaussianSplats extends Mesh {
             this.#focusDust.value.set(dust.r, dust.g, dust.b, f.amount ?? 1);
             const wind = transformDir(invModel, f.windMps ?? [0, 0, 0]);
             this.#focusWind.value.set(wind[0], wind[1], wind[2], performance.now() / 1000);
+            this.#focusOutside.value.set(f.outsideDust ?? 1, f.everywhere ?? 0, 0, 0);
         }
         this.#updateGather(invModel, worldScale);
         const fog = this.fog;
