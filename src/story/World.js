@@ -6,6 +6,7 @@ import { ScreenFade } from '../transitions/ScreenFade.js';
 import { windSpeed } from './gusts.js';
 
 const RAD_TO_DEG = 180 / Math.PI;
+const UP = new Vector3(0, 1, 0);
 
 export const STORY_DEFAULTS = {
     budget: 1_000_000,
@@ -16,6 +17,7 @@ export const STORY_DEFAULTS = {
     linkHoverColor: 0xffffff,
     linkLabelHeight: 0.16,
     eyeHeight: 1.6,
+    attention: { node: null, distanceM: 1.5, heightM: 1 },
     sky: { zenith: [0.24, 0.45, 0.78], horizon: [0.72, 0.83, 0.93], ground: [0.38, 0.38, 0.36] },
 };
 
@@ -51,13 +53,16 @@ export class World extends Group {
     #modes;
     #dioramaNode = null;
     #dioramaFrames = new Map();
+    #slots = new Map();
+    #visitor;
     #space = 0;
     #spaceTarget = 0;
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, visitor = null, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
+        this.#visitor = visitor ?? (() => this.#visitorFromCamera());
         this.#ctx = { renderer, story, camera, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
@@ -103,6 +108,7 @@ export class World extends Group {
     }
 
     start() {
+        this.#placeAttention();
         this.#emit('scene', 'start');
         if (this.#sequence.length) this.#goToStoryPoint(this.#sequence[0]);
     }
@@ -162,7 +168,7 @@ export class World extends Group {
         this.#stepDiorama(dtS);
         this.#stepWind(dtS);
         this.updateMatrixWorld();
-        this.#stepTriggers(camera);
+        this.#stepTriggers();
         for (const node of this.#nodes.values())
             node.render?.(
                 (id) => this.#nodes.get(id),
@@ -174,14 +180,40 @@ export class World extends Group {
         }
     }
 
-    #stepTriggers(camera) {
-        // the WebXR camera has no parent, so getWorldPosition would recompute its world matrix without the rig
-        const feet = new Vector3().setFromMatrixPosition(camera.matrixWorld);
-        feet.y -= this.#ctx.options.eyeHeight;
+    #visitorFromCamera() {
+        const matrix = this.#ctx.camera.matrixWorld;
+        const origin = new Vector3().setFromMatrixPosition(matrix);
+        origin.y -= this.#ctx.options.eyeHeight;
+        const forward = new Vector3(0, 0, -1).transformDirection(matrix);
+        return { origin, headingRad: Math.atan2(-forward.x, -forward.z) };
+    }
+
+    faceVisitor() {
+        if (this.#modes.progress > 0 || this.#nodes.get(this.storyPoint)?.props.diorama) return;
+        this.#placeAttention();
+    }
+
+    #placeAttention() {
+        const { node, distanceM, heightM } = this.#ctx.options.attention;
+        const attention = this.#nodes.get(node)?.object;
+        if (!attention) return null;
+        const { origin, headingRad } = this.#visitor();
+        const point = origin.clone().addScaledVector(new Vector3(-Math.sin(headingRad), 0, -Math.cos(headingRad)), distanceM);
+        point.y += heightM;
+        this.#flights = this.#flights.filter((flight) => flight.object !== attention);
+        this.updateMatrixWorld(true);
+        attention.position.copy(attention.parent.worldToLocal(point));
+        attention.quaternion.setFromAxisAngle(UP, headingRad).premultiply(attention.parent.getWorldQuaternion(new Quaternion()).invert());
+        this.updateMatrixWorld(true);
+        return attention;
+    }
+
+    #stepTriggers() {
+        const { origin: visitorOrigin } = this.#visitor();
         for (const node of this.#nodes.values()) {
             if (node.def.type !== 'Trigger') continue;
             const active = this.#shown(node) && this.#modes.progress === 0;
-            const inside = active && node.contains(feet);
+            const inside = active && node.contains(visitorOrigin);
             if (inside === node.inside) continue;
             node.inside = inside;
             if (inside && node.props.once && node.fired) continue;
@@ -257,13 +289,31 @@ export class World extends Group {
         if (!sphere) return false;
         const frame = this.#dioramaFrames.get(this.#dioramaNode);
         if (frame) {
+            if (this.#modes.progress === 0) this.#gatherInFront(frame);
             const center = frame.site.getWorldPosition(new Vector3());
-            this.#modes.toggle({ camera: this.#ctx.camera, center, sceneRadiusM: frame.radiusM, floorY, to: frame.to, scale: frame.scale });
+            this.#modes.toggle({ camera: this.#ctx.camera, center, sceneRadiusM: frame.radiusM, floorY, ...this.#slotWorld(frame.site) });
         } else {
             this.#modes.toggle({ camera: this.#ctx.camera, center: sphere.center, sceneRadiusM: sphere.radius, floorY });
         }
         if (this.storyPoint) this.#emit(this.storyPoint, this.#modes.diorama ? 'diorama' : 'scene');
         return true;
+    }
+
+    #gatherInFront({ site, wheel }) {
+        this.updateMatrixWorld(true);
+        const siteWorld = site.matrixWorld.clone();
+        if (!this.#placeAttention() || !wheel) return;
+        const slot = this.#slots.get(site).position;
+        this.#flights = this.#flights.filter((flight) => flight.object !== wheel.object);
+        wheel.object.quaternion.setFromAxisAngle(UP, -Math.atan2(slot.x, slot.z));
+        this.updateMatrixWorld(true);
+        wheel.object.matrixWorld.clone().invert().multiply(siteWorld).decompose(site.position, site.quaternion, site.scale);
+        this.updateMatrixWorld(true);
+    }
+
+    #slotWorld(site) {
+        const slot = this.#slots.get(site);
+        return { to: site.parent.localToWorld(slot.position.clone()), scale: site.parent.matrixWorld.getMaxScaleOnAxis() * slot.scale.x };
     }
 
     pickDiorama(raycaster) {
@@ -293,6 +343,8 @@ export class World extends Group {
         this.#ctx.dioramaShare = this.#modes.share;
         this.#tintTilesetSkies();
         if (!this.#dioramaNode?.splats) return;
+        const frame = this.#dioramaFrames.get(this.#dioramaNode);
+        if (frame && this.#modes.progress > 0) this.#modes.follow(this.#slotWorld(frame.site));
         this.#dioramaNode.splats.gather = this.#modes.gather;
         if (this.#modes.progress === 0) this.#dioramaNode = null;
     }
@@ -556,14 +608,22 @@ export class World extends Group {
         const splatNode = this.#nodes.get(splat);
         const entryNode = this.#nodes.get(entry);
         if (!site || !splatNode?.splats || !entryNode) return this.#warnOnce(`Flight ${node.def.id} opens a node that does not exist or has not loaded`);
-        const wheelNode = this.#nodes.get(wheel);
-        if (wheelNode) return this.#turnToFront(site, wheelNode, turnDegPerS, () => this.#playOpen(node, { splat, entry, radiusM }, durationS));
+        const wheelNode = this.#nodes.get(wheel) ?? null;
+        for (const [other, slot] of this.#slots) {
+            if (other === site) continue;
+            other.position.copy(slot.position);
+            other.scale.copy(slot.scale);
+        }
+        if (!this.#slots.has(site)) this.#slots.set(site, { position: site.position.clone(), scale: site.scale.clone() });
+        if (wheelNode) return this.#turnToFront(site, wheelNode, turnDegPerS, () => this.#openSite(node, { site, splatNode, entryNode, radiusM, wheelNode }, durationS));
+        this.#openSite(node, { site, splatNode, entryNode, radiusM, wheelNode }, durationS);
+    }
+
+    #openSite(node, { site, splatNode, entryNode, radiusM, wheelNode }, durationS) {
         this.updateMatrixWorld(true);
         const camera = this.#ctx.camera;
         camera.updateMatrixWorld(true);
         const eye = camera.getWorldPosition(new Vector3());
-        const dioramaCenter = site.getWorldPosition(new Vector3());
-        const dioramaScale = site.matrixWorld.getMaxScaleOnAxis();
         const entryInSite = site.worldToLocal(entryNode.object.getWorldPosition(new Vector3()));
         const parentScale = site.parent.matrixWorld.getMaxScaleOnAxis();
         site.scale.setScalar(1 / parentScale);
@@ -574,8 +634,8 @@ export class World extends Group {
         const scale = site.scale.toArray();
         this.#fly(node, new FlightPath({ keys: [{ atS: 0, scale }, { atS: durationS, scale }] }), site);
         const flight = this.#flights.at(-1);
-        flight.open = { splats: splatNode.splats, from: site.getWorldPosition(new Vector3()), to: dioramaCenter, scale: dioramaScale, radiusM };
-        this.#dioramaFrames.set(splatNode, { site, radiusM, to: dioramaCenter, scale: dioramaScale });
+        flight.open = { splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
+        this.#dioramaFrames.set(splatNode, { site, radiusM, wheel: wheelNode });
         this.#stepFlight(flight, 0);
     }
 
@@ -652,7 +712,8 @@ export class World extends Group {
         const pose = (flight.pose = flight.path.sample(flight.elapsedS, flight.pose ?? undefined));
         if (pose.fade !== undefined) this.#screenFade().opacity = flight.path.done(flight.elapsedS) ? 0 : pose.fade;
         if (flight.open) {
-            const { splats, from, to, scale, radiusM } = flight.open;
+            const { splats, site, from, radiusM } = flight.open;
+            const { to, scale } = this.#slotWorld(site);
             const progress = 1 - Math.min(1, flight.elapsedS / flight.path.durationS);
             splats.gather = progress > 0 ? { progress, from, to, radiusM, scale, spread: this.#modes.options.spread } : null;
         }

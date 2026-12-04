@@ -37,6 +37,11 @@ export class ModeSwitch {
         this.#to.y = eye.y - belowEyeM;
     }
 
+    follow({ to, scale }) {
+        this.#to.copy(to);
+        this.#scale = scale;
+    }
+
     update(dtS) {
         const step = dtS / this.options.durationS;
         this.progress = this.diorama ? Math.min(1, this.progress + step) : Math.max(0, this.progress - step);
