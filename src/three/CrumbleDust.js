@@ -106,8 +106,8 @@ export class CrumbleDust extends Sprite {
             const texel = ivec2(grainSeed(1).mul(CAPTURE_PX).floor(), grainSeed(2).mul(CAPTURE_PX).floor());
             const surface = capture.surfaceAtTexel(texel);
             const color = textureLoad(colorTexture, texel);
-            const size = pow(GRAIN_RANGE, pow(grainSeed(3), 5)).mul(MIN_GRAIN_M);
-            const { c0, c1, c2 } = crumblePiece(surface.xz);
+            const size = pow(GRAIN_RANGE, pow(grainSeed(3), 5)).mul(MIN_GRAIN_M).mul(fx.unit);
+            const { c0, c1, c2 } = crumblePiece(surface.xz, fx.unit);
             const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
             const puff = grainSeed(4).lessThan(PUFF_SHARE);
             const spawnS = select(puff, times.x.add(grainSeed(5).mul(0.3)), times.w.add(grainSeed(5).mul(fx.durationS).mul(0.05)));
@@ -180,25 +180,25 @@ export class CrumbleDust extends Sprite {
             const r = rest.element(instanceIndex);
             const p = pos.element(instanceIndex);
             const v = vel.element(instanceIndex);
-            const smallness = float(1).sub(paint.element(instanceIndex).w.div(MIN_GRAIN_M * GRAIN_RANGE));
+            const smallness = float(1).sub(paint.element(instanceIndex).w.div(fx.unit.mul(MIN_GRAIN_M * GRAIN_RANGE)));
             If(fx.time.lessThan(r.w), () => {
                 p.w.assign(-1);
             })
                 .ElseIf(p.w.lessThan(0), () => {
-                    const cells = crumblePiece(r.xz);
+                    const cells = crumblePiece(r.xz, fx.unit);
                     const { c0, c1, c2 } = cells;
                     const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
                     const heights = crumbleHeights(capture, cells, fx.center.y);
-                    const now = crumbleMove(r.xyz, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity);
-                    const before = crumbleMove(r.xyz, fx.time.sub(SPAWN_STEP_S), c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity);
-                    const kick = vec3(grainSeed(6).sub(0.5), grainSeed(7).mul(0.6).add(0.2), grainSeed(8).sub(0.5)).mul(1.2);
+                    const now = crumbleMove(r.xyz, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity, fx.unit);
+                    const before = crumbleMove(r.xyz, fx.time.sub(SPAWN_STEP_S), c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity, fx.unit);
+                    const kick = vec3(grainSeed(6).sub(0.5), grainSeed(7).mul(0.6).add(0.2), grainSeed(8).sub(0.5)).mul(fx.unit.mul(1.2));
                     v.assign(vec4(now.sub(before).div(SPAWN_STEP_S).add(kick), 0));
                     p.assign(vec4(now, 0));
                     r.assign(vec4(now, r.w));
                 })
                 .Else(() => {
                     const drag = mix(0.3, 2.5, smallness);
-                    const swirl = mx_noise_vec3(p.xyz.mul(0.12).add(vec3(0, fx.time.mul(0.4), 0))).mul(mix(0.5, 3, smallness));
+                    const swirl = mx_noise_vec3(p.xyz.div(fx.unit).mul(0.12).add(vec3(0, fx.time.mul(0.4), 0))).mul(mix(0.5, 3, smallness)).mul(fx.unit);
                     const accel = vec3(0, fx.gravity.negate(), 0).add(fx.wind.sub(v.xyz).mul(drag)).add(swirl);
                     const velocity = v.xyz.add(accel.mul(this.#dt));
                     v.assign(vec4(velocity, 0));
@@ -213,7 +213,7 @@ export class CrumbleDust extends Sprite {
             const target = targets.element(index);
             const targetLook = targetPaint.element(index);
             const gathered = targetLook.w.greaterThanEqual(0);
-            const smallness = float(1).sub(look.w.div(MIN_GRAIN_M * GRAIN_RANGE));
+            const smallness = float(1).sub(look.w.div(fx.unit.mul(MIN_GRAIN_M * GRAIN_RANGE)));
             const flightS = max(target.w.sub(released.w), 1e-3);
             const flight = clamp(fx.time.sub(released.w).div(flightS), 0, 1);
             const drop = flight.mul(FALL_LINEAR).add(flight.mul(flight).mul(1 - FALL_LINEAR));
@@ -252,8 +252,8 @@ export class CrumbleDust extends Sprite {
         const puff = view(puffIndex);
         const puffSeed = (k) => hash(float(puffIndex).mul(17).add(k));
         const ageS = max(fx.time.sub(puff.released.w), 0);
-        const billow = vec3(puffSeed(1).sub(0.5), puffSeed(2).mul(0.5), puffSeed(3).sub(0.5)).mul(ageS.mul(PUFF_SPREAD_MPS));
-        const puffSize = mix(PUFF_MIN_M, PUFF_MAX_M, smoothstep(0, PUFF_GROW_S, ageS)).mul(puffSeed(4).mul(0.6).add(0.7));
+        const billow = vec3(puffSeed(1).sub(0.5), puffSeed(2).mul(0.5), puffSeed(3).sub(0.5)).mul(ageS.mul(PUFF_SPREAD_MPS)).mul(fx.unit);
+        const puffSize = mix(PUFF_MIN_M, PUFF_MAX_M, smoothstep(0, PUFF_GROW_S, ageS)).mul(puffSeed(4).mul(0.6).add(0.7)).mul(fx.unit);
         const softness = disc.length().mul(disc.length()).mul(-3).exp();
         const cloudMaterial = new SpriteNodeMaterial({ transparent: true, depthWrite: false });
         cloudMaterial.positionNode = modelWorldMatrixInverse.mul(vec4(puff.shown.add(billow), 1)).xyz;

@@ -77,6 +77,7 @@ export class TileEffects {
     sculptRim = uniform(0);
     rivers = uniform(1);
     riverbed = uniform(new Color(0.24, 0.17, 0.11));
+    riverWater = uniform(new Color(0.25, 0.62, 1));
     edgeCenter = uniform(new Vector2());
     edgeRadius = uniform(1e9);
     edgeFeather = uniform(1);
@@ -108,7 +109,7 @@ export class TileEffects {
             Fn(() => {
                 const result = fallback.toVar();
                 If(fx.time.greaterThan(0), () => {
-                    const { c0, c1, c2 } = crumblePiece(rest.xz);
+                    const { c0, c1, c2 } = crumblePiece(rest.xz, fx.unit);
                     result.assign(value(c0, c1, c2));
                 });
                 return result;
@@ -141,11 +142,11 @@ export class TileEffects {
                 local.assign(modelWorldMatrixInverse.mul(vec4(mix(smooth, rest, shaped), 1)).xyz);
             });
             If(fx.time.greaterThan(0), () => {
-                const cells = crumblePiece(rest.xz);
+                const cells = crumblePiece(rest.xz, fx.unit);
                 const { c0, c1, c2 } = cells;
                 const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
                 const heights = crumbleHeights(this.capture, cells, fx.center.y);
-                const moved = crumbleMove(rest, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity);
+                const moved = crumbleMove(rest, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity, fx.unit);
                 local.assign(modelWorldMatrixInverse.mul(vec4(moved, 1)).xyz);
             });
             return local;
@@ -180,7 +181,7 @@ export class TileEffects {
         const flowed = smoothstep(0, RIVER_FRONT, ahead);
         const formed = varying(shaped);
         const painted = mix(this.clay, materialColor.rgb, smoothstep(0.55, 1, formed));
-        const watered = isRiver ? mix(this.riverbed, painted, flowed) : painted;
+        const watered = isRiver ? mix(this.riverbed, this.riverWater, flowed) : painted;
         material.colorNode = vec4(mix(watered, layer.rgb, cover).mul(this.tint).mul(this.exposure), materialColor.a);
         const moundNormal = normalize(mix(vec3(0, 1, 0), normalize(varying(fromCenter)), SCULPT_START_HEIGHT));
         const sphereNormal = normalize(cameraViewMatrix.mul(vec4(moundNormal, 0)).xyz);

@@ -1,4 +1,5 @@
 import { standalone } from './platform.js';
+import { DIORAMA_SKY, SCENE_SKY } from './skies.js';
 
 export { standalone };
 const pick = (desktop, headset) => (standalone ? headset : desktop);
@@ -46,13 +47,13 @@ export const config = {
     teleportCancel: 60,
     // splats grow in from the camera start position on load (front at speed·t + ½·acceleration·t² metres; lift scales the wobble); null disables
     reveal: { speed: 3, acceleration: 8, lift: 1 },
-    sky: { zenith: [0.24, 0.45, 0.78], horizon: [0.7, 0.6, 0.47], ground: [0.5, 0.41, 0.31] },
+    sky: SCENE_SKY,
     // moving dust on shells radiiM metres around the scene, for depth in VR, carried by wind: strength 0–1, height above the horizon (0 level, 1 straight up); null turns it off
     haze: { radiiM: [35, 70], strength: 0.7, height: 0.4 },
     // diorama mode (M, the Diorama button or the right grip): the scene is pulled, centre first, into a model radiusM metres across, distanceM ahead and belowEyeM under the eyes, over durationS; spread sets how far behind the centre the edges follow
     diorama: { radiusM: 0.5, distanceM: 0.9, belowEyeM: 0.65, durationS: 2, spread: 1.5 },
     // background in diorama mode, in place of sky
-    space: { zenith: [0.02, 0.022, 0.035], horizon: [0.07, 0.065, 0.075], ground: [0.035, 0.034, 0.04] },
+    space: DIORAMA_SKY,
     // dot grid on the floor in diorama mode, for steady reference points: dot spacing and radius in metres, fading out over fadeM
     dotGrid: { spacingM: 0.5, dotM: 0.008, fadeM: 4, color: [0.55, 0.6, 0.7] },
     // wind in m/s (world x, y, z): carries the dust on the haze shells and the drifting dust of a zone of interest

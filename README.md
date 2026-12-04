@@ -179,13 +179,16 @@ app's own background and floor grid. A `focus` `ShaderEffect` on a splat is a zo
 position, rotation and scale are the ellipsoid's centre, orientation and radii, so `transform` moves it, and its
 uniforms are `amount`, `feather`, `outsideOpacity`, `driftShare`, `driftOpacity` and `windMps`; it fades out in diorama
 mode. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
-sky to dark space and in the dot grid, `world.floor` says where the grid lies and how much to scale it, and tilesets fade
-into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
+sky to dark space and in the dot grid, `world.floor` says where the grid lies (`y` is null without `floorY`, for the
+viewer's own floor) and how much to scale it, and tilesets fade into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
 small, as a diorama, into the full-size scene around the camera: the group is scaled to full size and placed so the
 `entry` node is where the camera is, and the `gather` blend runs backwards from the diorama over `durationS`; it never
-moves the camera; `radiusM` is the share of the scene that unfolds. An `Annotation` with
+moves the camera; `radiusM` is the share of the scene that unfolds, around the group's origin. With `wheel` naming a
+group the splat's group sits on, the wheel first turns at `turnDegPerS` (100) until the splat's group is in front.
+Diorama mode afterwards shrinks the scene back to the spot and scale it opened from, and each toggle emits `diorama`
+or `scene` on the story point for rules to show or hide the rest of the model. An `Annotation` with
 `style: "dust"` is a title: its text, in the `font` family the app loads before the story starts, floats `textOffsetM`
-in front of a dust smudge (`src/three/DustSmudge.js`), a shader whose edge billows and sheds specks that drift away;
+in front of a dust smudge (`src/three/DustSmudge.js`), a shader whose edge slowly billows;
 placed in the world it floats there in VR too. `Video3D` draws a placeholder plane of `sizeM` with its `placeholder` text, hidden in diorama mode; it does not
 play videos yet.
 
@@ -208,8 +211,10 @@ The splat and tileset classes carry the shader side:
 - `GaussianSplats.disperse = { origin, radius, progress, durationS, wind, gravity, mode }` breaks a splat apart. In `crumble` mode the edges go first and fall; in `wind` mode the points blow away downwind.
 - `GaussianSplats.grade = { tint, exposure }` and `Tileset.tint` / `Tileset.exposure` colour the scene, for example day to night.
 - `Tileset.setOverlay({ texture, bounds, opacity })` lays an image over the tiles from above.
+- A tileset's crumble (cracks, falling pieces, dust and its wind) is sized for the story's own metres: shrink the group
+  holding a `Tileset` node and the crumble shrinks with it (`Tileset.unitFrame`).
 - `Tileset.rivers` (0–1) flows the rivers baked into the tiles (materials named like "river") in from the highest ground
-  down; until then they show as dry riverbeds. `Tileset.setEdgeFade({ center, radius, feather })` fades the tiles out
+  down as light blue water; until then they show as dry riverbeds. `Tileset.setEdgeFade({ center, radius, feather })` fades the tiles out
   beyond a horizontal radius.
 - `BoxParticles` that fall (wind with a downward part) enter their box from the top after `restart()`, so snow and rain
   begin falling when they start instead of appearing everywhere at once.

@@ -106,6 +106,7 @@ class TilesetNode extends NodeBase {
         }
         if (this.disposed) return tileset.dispose();
         tileset.setSky(this.ctx.sky);
+        tileset.unitFrame = this.object.parent;
         this.object.add(tileset);
         this.tileset = tileset;
     }

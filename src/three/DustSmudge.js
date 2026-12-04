@@ -1,11 +1,7 @@
 import { DoubleSide, Mesh, MeshBasicNodeMaterial, PlaneGeometry } from 'three/webgpu';
-import { float, floor, fract, hash, length, mix, mx_fractal_noise_float, smoothstep, uniform, uv, vec2, vec3 } from 'three/tsl';
+import { float, length, mix, mx_fractal_noise_float, smoothstep, uniform, uv, vec2, vec3 } from 'three/tsl';
 
-const SPECK_CELLS = [16, 7];
-const MARGIN = 1.6;
-// hash() takes a uint, so cell indices are kept positive
-const SPECK_CELL_OFFSET = 1e5;
-const SPECK_DRIFT = [0.35, 0.06];
+const MARGIN = 1.4;
 
 export class DustSmudge extends Mesh {
     #time = uniform(0);
@@ -23,15 +19,8 @@ export class DustSmudge extends Mesh {
         const grain = mx_fractal_noise_float(vec3(q.mul(vec2(7, 4)), time.mul(0.04)), 3, 2, 0.5);
         const color = mix(vec3(...core), vec3(...edge), smoothstep(0.45, 0.95, reach).mul(0.8).add(grain.mul(0.25)).clamp(0, 1));
 
-        const cells = q.mul(vec2(...SPECK_CELLS)).sub(vec2(...SPECK_DRIFT).mul(time).mul(vec2(...SPECK_CELLS)));
-        const cell = floor(cells).add(SPECK_CELL_OFFSET);
-        const seed = hash(cell.x.add(cell.y.mul(157)).mod(16777216));
-        const offset = vec2(hash(cell.x.mul(3.1).add(cell.y.mul(71))), hash(cell.x.mul(5.7).add(cell.y.mul(29)))).sub(0.5).mul(0.6);
-        const speck = float(1).sub(smoothstep(0.02, 0.16, length(fract(cells).sub(0.5).sub(offset)))).mul(smoothstep(0.86, 0.94, seed));
-        const shed = smoothstep(0.7, 0.9, reach).mul(float(1).sub(smoothstep(0.9, 1.25, reach)));
-
         material.colorNode = color;
-        material.opacityNode = body.max(speck.mul(shed).mul(0.6)).mul(this.#opacity);
+        material.opacityNode = body.mul(this.#opacity);
     }
 
     get opacity() {

@@ -17,6 +17,7 @@ const GATHER_START = 0.35;
 const GATHER_END = 1.3;
 const MIN_FLIGHT = 0.2;
 const ALL_LANDED_AFTER_S = 1;
+const GRAVITY_MPS2 = 9.8;
 
 export class Tileset extends Group {
     #renderer;
@@ -37,6 +38,7 @@ export class Tileset extends Group {
     dissolve = 0;
     dissolveDurationS = 3;
     dissolveCenter = new Vector3();
+    unitFrame = null;
     dissolveThicknessM = 1;
     dust = null;
     shadow = null;
@@ -185,6 +187,7 @@ export class Tileset extends Group {
         if (this.#capture.warmed || this.dissolve > 0 || !settled) return;
         this.#capture.warmUp(this.#renderer, this.#tiles.group, sphere, CAPTURE_BUDGET_MS);
         if (!this.#capture.warmed) return;
+        this.#syncCrumbleUnit();
         this.#startBodies();
         this.#bodies.stop();
     }
@@ -200,6 +203,7 @@ export class Tileset extends Group {
             return;
         }
         if (this.#crumbleS === 0) {
+            this.#syncCrumbleUnit();
             fx.center.value.copy(this.dissolveCenter);
             fx.radius.value = this.#reachFrom(this.dissolveCenter);
             fx.durationS.value = this.dissolveDurationS;
@@ -210,7 +214,7 @@ export class Tileset extends Group {
         }
         this.#crumbleS = this.dissolve < 1 ? Math.max(this.#crumbleS, this.dissolve * this.dissolveDurationS) : this.#crumbleS + dtS;
         fx.time.value = this.#crumbleS;
-        fx.wind.value.fromArray(this.dust?.windMps ?? [0, 0, 0]);
+        fx.wind.value.fromArray(this.dust?.windMps ?? [0, 0, 0]).multiplyScalar(fx.unit.value);
         if (this.#crumbled()) this.#bodies?.stop();
         else this.#bodies?.step();
         const gather = this.#gatherWindow();
@@ -219,6 +223,13 @@ export class Tileset extends Group {
         const doneS = gathering ? gather.endS + ALL_LANDED_AFTER_S : this.dissolveDurationS * ALL_DUST_AT + (this.dust?.lifeS ?? 4) * DUST_FADED_AFTER_LIVES;
         if (this.#crumbleS > doneS) this.#dust?.stop();
         else this.#dust?.step(dtS);
+    }
+
+    #syncCrumbleUnit() {
+        const fx = this.#effects.crumble;
+        this.updateMatrixWorld(true);
+        fx.unit.value = this.unitFrame ? this.unitFrame.matrixWorld.getMaxScaleOnAxis() : 1;
+        fx.gravity.value = GRAVITY_MPS2 * fx.unit.value;
     }
 
     #gatherWindow() {
@@ -294,7 +305,7 @@ export class Tileset extends Group {
     }
 
     #startBodies() {
-        const columns = Math.ceil(this.#capture.size.value / CRUMB_M) + 3;
+        const columns = Math.ceil(this.#capture.size.value / (CRUMB_M * this.#effects.crumble.unit.value)) + 3;
         if (this.#bodies?.columns !== columns) {
             this.#bodies?.removeFromParent();
             this.#bodies?.dispose();

@@ -55,9 +55,10 @@ export class CrumbleBodies extends Mesh {
 
     start(thicknessM) {
         const origin = this.#capture.origin.value;
-        this.#base.value.set(Math.floor(origin.x / CRUMB_M) - 1, Math.floor(origin.y / CRUMB_M) - 1);
+        const crumbM = CRUMB_M * this.#fx.unit.value;
+        this.#base.value.set(Math.floor(origin.x / crumbM) - 1, Math.floor(origin.y / crumbM) - 1);
         this.#columns.value = this.columns;
-        this.#thickness.value = thicknessM;
+        this.#thickness.value = thicknessM * this.#fx.unit.value;
         this.#renderer.compute(this.#init);
         this.#renderer.compute(this.#ring);
         this.visible = true;
@@ -89,9 +90,9 @@ export class CrumbleBodies extends Mesh {
 
         this.#init = Fn(() => {
             const i = float(instanceIndex);
-            const site = crumbSite(cellOfBody(i));
+            const site = crumbSite(cellOfBody(i), fx.unit);
             const surface = capture.surfaceAt(site.xy);
-            const cells = crumblePiece(site.xy);
+            const cells = crumblePiece(site.xy, fx.unit);
             const { c0, c1, c2 } = cells;
             const thickness = this.#thickness.mul(crumbRandom(site.z, 12).mul(0.4).add(0.6));
             crumb(instanceIndex, 0).assign(vec4(site.x, surface.y, site.y, select(surface.w.greaterThan(0.5), thickness, 0)));
@@ -108,12 +109,12 @@ export class CrumbleBodies extends Mesh {
             const angle = j.mod(RING).mul((2 * Math.PI) / RING);
             const direction = vec2(cos(angle), sin(angle));
             const cell = cellOfBody(i);
-            const site = crumbSite(cell).xy;
-            const reach = float(CRUMB_M * 1.5).toVar();
+            const site = crumbSite(cell, fx.unit).xy;
+            const reach = fx.unit.mul(CRUMB_M * 1.5).toVar();
             for (let x = -2; x <= 2; x++) {
                 for (let y = -2; y <= 2; y++) {
                     if (x === 0 && y === 0) continue;
-                    const toNeighbour = crumbSite(cell.add(vec2(x, y))).xy.sub(site);
+                    const toNeighbour = crumbSite(cell.add(vec2(x, y)), fx.unit).xy.sub(site);
                     const along = dot(toNeighbour, direction);
                     const bisector = dot(toNeighbour, toNeighbour).div(max(along, 1e-4).mul(2));
                     reach.assign(select(along.greaterThan(1e-4), min(reach, bisector), reach));
@@ -143,7 +144,7 @@ export class CrumbleBodies extends Mesh {
             If(shown, () => {
                 const [c0, c1, c2] = [1, 2, 3].map((n) => crumb(instanceIndex, n));
                 const h = crumb(instanceIndex, 5).xyz;
-                const move = (p) => crumbleMove(p, fx.time, c0, c1, c2, t, h, fx.center, fx.wind, fx.gravity);
+                const move = (p) => crumbleMove(p, fx.time, c0, c1, c2, t, h, fx.center, fx.wind, fx.gravity, fx.unit);
                 const origin = move(b.xyz);
                 frame(instanceIndex, 0).assign(vec4(move(b.xyz.add(vec3(1, 0, 0))).sub(origin), 0));
                 frame(instanceIndex, 1).assign(vec4(move(b.xyz.add(vec3(0, 1, 0))).sub(origin), 0));
@@ -161,8 +162,9 @@ export class CrumbleBodies extends Mesh {
         const sink = select(kind.lessThan(0.5), b.w.mul(CAP_SINK), select(kind.greaterThan(1.5), b.w, 0));
         const rest = top.sub(vec3(0, sink, 0)).sub(b.xyz);
         const outward = normalize(vec3(edge.x.sub(b.x), 0, edge.z.sub(b.z)).add(vec3(1e-5, 0, 0)));
+        const stepM = fx.unit.mul(SLOPE_STEP_M);
         const heightNear = (dx, dz) => capture.heightAt(top.xz.add(vec2(dx, dz)), top.y);
-        const slope = normalize(vec3(heightNear(-SLOPE_STEP_M, 0).sub(heightNear(SLOPE_STEP_M, 0)), SLOPE_STEP_M * 2, heightNear(0, -SLOPE_STEP_M).sub(heightNear(0, SLOPE_STEP_M))));
+        const slope = normalize(vec3(heightNear(stepM.negate(), 0).sub(heightNear(stepM, 0)), stepM.mul(2), heightNear(0, stepM.negate()).sub(heightNear(0, stepM))));
         const restNormal = select(kind.lessThan(0.5), slope, select(kind.greaterThan(2.5), vec3(0, -1, 0), outward));
         const [ax, ay, az, origin] = [0, 1, 2, 3].map((n) => frame(instanceIndex, n));
         const moved = origin.xyz.add(ax.xyz.mul(rest.x)).add(ay.xyz.mul(rest.y)).add(az.xyz.mul(rest.z));

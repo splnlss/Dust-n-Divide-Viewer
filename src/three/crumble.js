@@ -13,6 +13,7 @@ export function crumbleUniforms() {
         radius: uniform(1),
         wind: uniform(new Vector3()),
         gravity: uniform(9.8),
+        unit: uniform(1),
     };
 }
 
@@ -30,7 +31,10 @@ const siteOf = (cell, level) => {
 };
 
 export const CRUMB_M = CELL_M[2];
-export const crumbSite = (cell) => siteOf(cell, 2);
+export const crumbSite = (cell, unit) => {
+    const site = siteOf(cell, 2);
+    return vec3(site.xy.mul(unit), site.z);
+};
 export { random as crumbRandom };
 
 const cellOf = (level) =>
@@ -50,11 +54,12 @@ const cellOf = (level) =>
 
 const cellFns = CELL_M.map((_, level) => cellOf(level));
 
-export function crumblePiece(xz) {
-    const c2 = cellFns[2](xz);
+export function crumblePiece(xz, unit) {
+    const c2 = cellFns[2](xz.div(unit));
     const c1 = cellFns[1](c2.xy);
     const c0 = cellFns[0](c1.xy);
-    return { c0, c1, c2 };
+    const scaled = (c) => vec4(c.xy.mul(unit), c.z, c.w.mul(unit));
+    return { c0: scaled(c0), c1: scaled(c1), c2: scaled(c2) };
 }
 
 export const crumbleTimes = Fn(([c0, c1, c2, center, radius, durationS]) => {
@@ -83,15 +88,15 @@ const DRIFT = 0.3;
 const DRIFT_EXTRA = 0.6;
 const WIND_SHARE = 0.5;
 
-function settleMotion(level, cell, time, startS) {
+function settleMotion(level, cell, time, startS, unit) {
     const seed = cell.z;
     const ease = smoothstep(0, SETTLE_S, time.sub(startS));
     const axis = normalize(vec3(random(seed, 5).sub(0.5), 0, random(seed, 7).sub(0.5)).add(vec3(1e-4, 0, 0)));
     const angle = random(seed, 8).mul(0.5).add(0.5).mul(TILT_RAD[level]).mul(ease);
-    return { axis, angle, shift: vec3(0, -SETTLE_M[level], 0).mul(ease) };
+    return { axis, angle, shift: vec3(0, -SETTLE_M[level], 0).mul(unit).mul(ease) };
 }
 
-function fallMotion(cell, time, startS, center, wind, gravity) {
+function fallMotion(cell, time, startS, center, wind, gravity, unit) {
     const seed = cell.z;
     const dt = max(time.sub(startS), 0);
     const axis = normalize(vec3(random(seed, 5).sub(0.5), random(seed, 6).sub(0.5).mul(0.3), random(seed, 7).sub(0.5)));
@@ -103,6 +108,7 @@ function fallMotion(cell, time, startS, center, wind, gravity) {
         .add(sideways)
         .mul(speed)
         .add(vec3(0, 0.2, 0))
+        .mul(unit)
         .add(wind.mul(WIND_SHARE))
         .mul(dt)
         .add(vec3(0, gravity.mul(dt).mul(dt).mul(-0.5), 0));
@@ -115,10 +121,10 @@ export function crumbleHeights(capture, { c0, c1, c2 }, fallbackY) {
     return vec3(capture.heightAt(c0.xy, fallbackY), capture.heightAt(c1.xy, fallbackY), capture.heightAt(c2.xy, fallbackY));
 }
 
-export const crumbleMove = Fn(([rest, time, c0, c1, c2, times, heights, center, wind, gravity]) => {
+export const crumbleMove = Fn(([rest, time, c0, c1, c2, times, heights, center, wind, gravity, unit]) => {
     const starts = [times.x, times.y, times.z];
     const pivotHeights = [heights.x, heights.y, heights.z];
-    const motions = [settleMotion(0, c0, time, starts[0]), settleMotion(1, c1, time, starts[1]), fallMotion(c2, time, starts[2], center, wind, gravity)];
+    const motions = [settleMotion(0, c0, time, starts[0], unit), settleMotion(1, c1, time, starts[1], unit), fallMotion(c2, time, starts[2], center, wind, gravity, unit)];
     const moved = [];
     for (const [level, c] of [c0, c1, c2].entries()) {
         let pivot = vec3(c.x, pivotHeights[level], c.y);
