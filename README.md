@@ -157,7 +157,8 @@ or stretch it (keys `1`, `2`, `3` switch between them) and set how the splats ou
 
 ## Release
 
-Bump `version` in `package.json` and push to `main`; GitHub Actions publishes it.
+Every push to `main` is published by GitHub Actions as `<major>.<minor>.<run number>`, the major and minor taken from
+`version` in `package.json`. Bump those there for a breaking change.
 
 ## Story runtime
 
