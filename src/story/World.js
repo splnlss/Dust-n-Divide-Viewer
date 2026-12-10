@@ -62,6 +62,8 @@ export class World extends Group {
     #pendingOpen = null;
     #preloads = new Set();
     #wantDiorama = null;
+    #isolating = false;
+    #isolated = [];
     #loadingLabel = null;
     #loadingAspect = 1;
     #loadingGlow = null;
@@ -418,17 +420,37 @@ export class World extends Group {
         this.#modes.update(dtS);
         this.#ctx.dioramaShare = this.#modes.share;
         this.#tintTilesetSkies();
+        const frame = this.#dioramaNode && this.#dioramaFrames.get(this.#dioramaNode);
+        this.#isolate(frame);
         if (!this.#dioramaNode?.splats) return this.#placeUndersides();
-        const frame = this.#dioramaFrames.get(this.#dioramaNode);
         if (frame && this.#modes.progress > 0) this.#modes.follow(this.#slotWorld(frame.site));
         this.#placeUndersides();
-        this.#dioramaNode.splats.gather = this.#modes.gather;
-        if (frame?.proxy?.splats) frame.proxy.splats.gather = this.#modes.diorama ? this.#modes.gather : null;
+        const gather = this.#modes.gather;
+        if (gather && frame) gather.cut = this.#floorCut(frame.site);
+        this.#dioramaNode.splats.gather = gather;
+        if (frame?.proxy?.splats) frame.proxy.splats.gather = this.#modes.diorama ? gather : null;
         if (frame?.proxy && this.#modes.diorama && this.#modes.progress === 1 && this.#dioramaNode.object.visible) {
             this.#dioramaNode.object.visible = false;
             frame.proxy.object.visible = true;
         }
         if (this.#modes.progress === 0) this.#dioramaNode = null;
+    }
+
+    #floorCut(site) {
+        return { point: site.localToWorld(new Vector3(0, -this.#modes.options.cutBelowM, 0)), normal: UP.clone().transformDirection(site.matrixWorld) };
+    }
+
+    #isolate(frame) {
+        const isolate = !!frame?.wheel && this.#modes.turning;
+        if (isolate === this.#isolating) return;
+        this.#isolating = isolate;
+        if (!isolate) {
+            for (const object of this.#isolated) object.visible = true;
+            this.#isolated = [];
+            return;
+        }
+        this.#isolated = [...this.#nodes.values()].filter((node) => node.def.type === 'Turntable' && node.targets.includes(frame.wheel) && node.object.visible).map((node) => node.object);
+        for (const object of this.#isolated) object.visible = false;
     }
 
     setXR() {

@@ -48,7 +48,7 @@ export async function createWebGPURenderer(parameters = {}) {
 const splatVertex = (maxR2, alphaCut, antialiased) =>
     wgslFn(
         `
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -111,6 +111,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   center = pulled.xyz;
   let gatherSize = mix(1.0, gatherTo.w, pulled.w);
   focusAlpha *= mix(1.0, 1.0 - smoothstep(1.0, GATHER_CROP, distance(a.xyz, gatherFrom.xyz) / gatherFrom.w), pulled.w);
+  if (dot(a.xyz, gatherCut.xyz) < gatherCut.w) { focusAlpha *= 1.0 - pulled.w; }
   if (focusAlpha <= 0.0) { return culled; }
   let vp = (modelView * vec4f(center, 1.0)).xyz;
   let depth = -vp.z;
@@ -245,6 +246,7 @@ export class GaussianSplats extends Mesh {
     #gatherFrom = uniform(new Vector4(0, 0, 0, 1));
     #gatherTo = uniform(new Vector4(0, 0, 0, 1));
     #gatherProgress = uniform(new Vector4());
+    #gatherCut = uniform(new Vector4(0, 0, 0, -1));
     #gatherFrame = new Float32Array(12);
     #splatA = null;
     reveal = null;
@@ -359,6 +361,7 @@ export class GaussianSplats extends Mesh {
             gatherFrom: this.#gatherFrom,
             gatherTo: this.#gatherTo,
             gatherProgress: this.#gatherProgress,
+            gatherCut: this.#gatherCut,
         });
         const material = new NodeMaterial();
         material.vertexNode = packed.element(0);
@@ -516,6 +519,12 @@ export class GaussianSplats extends Mesh {
         const to = transformPoint(invModel, g.to.toArray());
         this.#gatherFrom.value.set(from[0], from[1], from[2], g.radiusM / worldScale);
         this.#gatherTo.value.set(to[0], to[1], to[2], g.scale);
+        if (g.cut) {
+            const point = transformPoint(invModel, g.cut.point.toArray());
+            const [nx, ny, nz] = transformDir(invModel, g.cut.normal.toArray());
+            const length = Math.hypot(nx, ny, nz);
+            this.#gatherCut.value.set(nx / length, ny / length, nz / length, (nx * point[0] + ny * point[1] + nz * point[2]) / length);
+        } else this.#gatherCut.value.set(0, 0, 0, -1);
         this.#gatherFrame.set([...this.#gatherFrom.value.toArray(), ...this.#gatherTo.value.toArray(), ...this.#gatherProgress.value.toArray()]);
     }
 

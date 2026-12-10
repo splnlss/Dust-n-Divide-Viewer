@@ -50,8 +50,8 @@ export const config = {
     sky: SCENE_SKY,
     // moving dust on shells radiiM metres around the scene, for depth in VR, carried by wind: strength 0–1, height above the horizon (0 level, 1 straight up); null turns it off
     haze: { radiiM: [35, 70], strength: 0.7, height: 0.4 },
-    // diorama mode (M, the Diorama button or the right grip): the scene is pulled, centre first, into a model radiusM metres across, distanceM ahead and belowEyeM under the eyes, over durationS; spread sets how far behind the centre the edges follow
-    diorama: { radiusM: 0.5, distanceM: 0.9, belowEyeM: 0.65, durationS: 2, spread: 1.5 },
+    // diorama mode (M, the Diorama button or the right grip): the scene is pulled, centre first, into a model radiusM metres across, distanceM ahead and belowEyeM under the eyes, over durationS; spread sets how far behind the centre the edges follow; cutBelowM hides an island's splats more than that many island metres below its ground
+    diorama: { radiusM: 0.5, distanceM: 0.9, belowEyeM: 0.65, durationS: 2, spread: 1.5, cutBelowM: 2 },
     // background in diorama mode, in place of sky
     space: DIORAMA_SKY,
     // dot grid on the floor in diorama mode, for steady reference points: dot spacing and radius in metres, fading out over fadeM

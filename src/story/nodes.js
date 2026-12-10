@@ -842,21 +842,25 @@ function blacken(model) {
 class PlaceholderNode extends NodeBase {
     gatherMatrix = null;
     #carrier = new Group();
+    #facing = new Group();
     #inverse = new Matrix4();
+    #cameraLocal = new Vector3();
 
     constructor(def, ctx) {
         super(def, ctx);
-        const sizeM = this.props.sizeM ?? 20;
+        const radiusM = (this.props.sizeM ?? 20) / 2;
+        const edgeM = radiusM * 0.025;
+        const white = { color: 0xffffff, side: DoubleSide };
+        const arch = new Mesh(new RingGeometry(radiusM - edgeM, radiusM, 96, 1, 0, Math.PI), new MeshBasicMaterial(white));
         const { texture, aspect } = placeholderTexture(this.props.text ?? 'Placeholder');
-        const material = new MeshBasicMaterial({ map: texture, side: DoubleSide });
-        const ground = new Mesh(new PlaneGeometry(sizeM, sizeM / aspect), material);
-        ground.rotation.x = -Math.PI / 2;
-        const card = new Mesh(new PlaneGeometry(sizeM * 0.6, (sizeM * 0.6) / aspect), material);
-        card.position.set(0, (sizeM * 0.3) / aspect, -sizeM / (2 * aspect));
-        this.#carrier.add(ground, card);
+        const textWidthM = Math.min(radiusM * 1.5, radiusM * 0.7 * aspect);
+        const text = new Mesh(new PlaneGeometry(textWidthM, textWidthM / aspect), new MeshBasicMaterial({ ...white, map: texture, transparent: true, depthWrite: false }));
+        text.position.y = radiusM * 0.4;
+        this.#facing.add(arch, text);
+        this.#carrier.add(this.#facing);
         if (this.props.boxM) {
             const [w, h, d] = this.props.boxM;
-            const box = new LineSegments(new EdgesGeometry(new BoxGeometry(w, h, d)), new LineBasicMaterial({ color: 0xd0312d }));
+            const box = new LineSegments(new EdgesGeometry(new BoxGeometry(w, h, d)), new LineBasicMaterial({ color: 0xffffff }));
             box.position.y = h / 2;
             this.#carrier.add(box);
         }
@@ -869,6 +873,12 @@ class PlaceholderNode extends NodeBase {
         if (this.gatherMatrix) this.#carrier.matrix.copy(this.#inverse.copy(this.object.matrixWorld).invert()).multiply(this.gatherMatrix).multiply(this.object.matrixWorld);
         else this.#carrier.matrix.identity();
         this.#carrier.matrixWorldNeedsUpdate = true;
+    }
+
+    update(camera) {
+        this.#inverse.multiplyMatrices(this.object.matrixWorld, this.#carrier.matrix).invert();
+        this.#cameraLocal.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(this.#inverse);
+        this.#facing.rotation.y = Math.atan2(this.#cameraLocal.x, this.#cameraLocal.z);
     }
 }
 
