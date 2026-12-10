@@ -30,6 +30,7 @@ export function defaultAssetUrl(story, path) {
 }
 const FRAME_PITCH_RAD = 25 / RAD_TO_DEG;
 const WARM_LIMIT_MS = 8000;
+const LOAD_RETRY_MS = 3000;
 const WIND_CHANGE_S = 3;
 const GUSTS_HZ = 0.15;
 
@@ -59,6 +60,8 @@ export class World extends Group {
     #dioramaFrames = new Map();
     #slots = new Map();
     #pendingOpen = null;
+    #preloads = new Set();
+    #wantDiorama = null;
     #loadingLabel = null;
     #loadingAspect = 1;
     #loadingGlow = null;
@@ -159,6 +162,10 @@ export class World extends Group {
         return this.#nodes.get(this.#point)?.props.title ?? null;
     }
 
+    get storyPointNarration() {
+        return this.#nodes.get(this.#point)?.props.narration ?? null;
+    }
+
     spawn() {
         const entries = [...this.#nodes.values()].filter((node) => node.def.type === 'EntryPoint');
         const entry = entries.find((node) => node.props.default) ?? entries[0];
@@ -179,6 +186,7 @@ export class World extends Group {
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
         this.#stepPendingOpen(camera);
+        this.#stepWantDiorama();
         this.#stepDiorama(dtS);
         this.#stepWind(dtS);
         this.updateMatrixWorld();
@@ -190,8 +198,9 @@ export class World extends Group {
             );
         for (const node of this.#nodes.values()) {
             if (node.update && this.#shown(node)) node.update(camera);
-            else if (node.prepare && node.props.preload) node.prepare(camera);
+            else if (node.prepare && (node.props.preload || this.#preloads.has(node))) node.prepare(camera);
         }
+        for (const node of this.#preloads) this.#ensureLoaded(node);
     }
 
     #visitorFromCamera() {
@@ -209,7 +218,11 @@ export class World extends Group {
 
     #placeAttention() {
         const { node, distanceM, heightM } = this.#ctx.options.attention;
-        const attention = this.#nodes.get(node)?.object;
+        return this.#placeInFront(node, distanceM, heightM);
+    }
+
+    #placeInFront(id, distanceM = this.#ctx.options.attention.distanceM, heightM = this.#ctx.options.attention.heightM) {
+        const attention = this.#nodes.get(id)?.object;
         if (!attention) return null;
         const { origin, headingRad } = this.#visitor();
         const point = origin.clone().addScaledVector(new Vector3(-Math.sin(headingRad), 0, -Math.cos(headingRad)), distanceM);
@@ -471,7 +484,10 @@ export class World extends Group {
     }
 
     #ensureLoaded(node) {
-        node.loading ??= node.load().catch((err) => console.warn(`Could not load ${node.def.id}:`, err));
+        node.loading ??= node.load().catch((err) => {
+            console.warn(`Could not load ${node.def.id}, retrying:`, err);
+            setTimeout(() => (node.loading = null), LOAD_RETRY_MS);
+        });
         return node.loading;
     }
 
@@ -499,6 +515,11 @@ export class World extends Group {
             else if (action.do === 'goToStoryPoint') this.#goToStoryPoint(args.point);
             else if (action.do === 'next') this.next();
             else if (action.do === 'back') this.back();
+            else if (action.do === 'diorama') this.#wantDiorama = { on: args.on ?? true, flipped: args.flipped ?? false, turnTo: args.turnTo ?? null, turned: false };
+            else if (action.do === 'face') this.#placeInFront(args.node, args.distanceM, args.heightM);
+            else if (action.do === 'emit') this.#emit(args.node, args.event);
+            else if (action.do === 'preload') this.#preload(args.node);
+            else this.#warnOnce(`scene ${action.do} is not supported yet`);
             return;
         }
         const node = this.#nodes.get(action.node);
@@ -539,6 +560,13 @@ export class World extends Group {
         }
     }
 
+    #preload(id) {
+        const node = this.#nodes.get(id);
+        if (!node?.load) return this.#warnOnce(`scene preload needs a node that loads, not "${id}"`);
+        this.#preloads.add(node);
+        this.#ensureLoaded(node);
+    }
+
     #goToStoryPoint(id) {
         const point = this.#nodes.get(id);
         if (point?.def.type !== 'StoryPoint') return this.#warnOnce(`No story point "${id}"`);
@@ -549,6 +577,9 @@ export class World extends Group {
         this.#flights = [];
         this.#endLoading();
         this.#pendingOpen = null;
+        this.#wantDiorama = null;
+        this.#preloads.clear();
+        if (this.#screen) this.#screen.opacity = 0;
         for (const frame of this.#dioramaFrames.values()) if (frame.proxy?.splats) frame.proxy.splats.gather = null;
         const previous = this.storyPoint;
         if (previous) this.#emit(previous, 'leave');
@@ -660,12 +691,19 @@ export class World extends Group {
         this.#fly(node, new OrbitMove({ start, center: this.#bounds(focusNode).center, angleRad: (angleDeg * Math.PI) / 180, durationS: durationS ?? 12 }), null);
     }
 
-    #playOpen(node, { splat, entry, radiusM = 25, wheel, proxy }, durationS = this.#modes.options.durationS) {
+    #playOpen(node, { splat, entry, radiusM = 25, wheel, proxy, face = false, keep = false, blinkS = 1 }, durationS = this.#modes.options.durationS) {
         const site = this.#nodes.get(node.target)?.object;
         const splatNode = this.#nodes.get(splat);
         const entryNode = this.#nodes.get(entry);
         const proxyNode = proxy ? this.#nodes.get(proxy) : null;
         if (!site || !splatNode?.load || !entryNode || (proxy && !proxyNode)) return this.#warnOnce(`Flight ${node.def.id} opens a node that does not exist`);
+        if (this.#isOpen(site, splatNode)) {
+            if (keep) return this.#emit(node.def.id, 'ended');
+            const end = this.#siteAt(site, entryNode, face, false);
+            this.#flights = this.#flights.filter((flight) => flight.object !== site);
+            return this.#fly(node, new FadeCut({ end, durationS: blinkS }), site);
+        }
+        if (keep && this.#modes.progress > 0 && this.#dioramaFrames.get(splatNode)?.site === site) return this.#emit(node.def.id, 'ended');
         if (this.#modes.progress > 0) {
             if (this.#dioramaNode?.splats) this.#dioramaNode.splats.gather = null;
             this.#dioramaNode = null;
@@ -674,19 +712,86 @@ export class World extends Group {
         for (const [other, frame] of this.#dioramaFrames) {
             if (other === splatNode || !frame.proxy) continue;
             if (frame.proxy.splats) frame.proxy.splats.gather = null;
-            other.unload();
             this.#dioramaFrames.delete(other);
+        }
+        for (const other of this.#nodes.values()) {
+            const loaded = other.def.type === 'GaussianSplat' && !other.props.preload && (other.splats || other.loading);
+            if (loaded && other !== splatNode && !this.#preloads.has(other)) other.unload();
         }
         this.#ensureLoaded(splatNode);
         this.#endLoading();
-        this.#pendingOpen = { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, wheelNode: this.#nodes.get(wheel) ?? null };
+        this.#pendingOpen = { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
+    }
+
+    #isOpen(site, splatNode) {
+        if (this.#modes.progress > 0 || this.#dioramaFrames.get(splatNode)?.site !== site || !this.#shown(splatNode) || !splatNode.splats?.ready) return false;
+        this.updateMatrixWorld(true);
+        return Math.abs(site.matrixWorld.getMaxScaleOnAxis() - 1) < 1e-3;
+    }
+
+    #siteAt(site, entryNode, face, commit) {
+        this.updateMatrixWorld(true);
+        const before = { position: site.position.clone(), quaternion: site.quaternion.clone(), scale: site.scale.clone() };
+        const eye = this.#ctx.camera.getWorldPosition(new Vector3());
+        site.scale.setScalar(1 / site.parent.matrixWorld.getMaxScaleOnAxis());
+        if (face) {
+            const forward = new Vector3(0, 0, -1).applyQuaternion(entryNode.object.getWorldQuaternion(new Quaternion()));
+            const turn = new Quaternion().setFromAxisAngle(UP, this.#visitor().headingRad - Math.atan2(-forward.x, -forward.z));
+            const siteWorld = site.getWorldQuaternion(new Quaternion());
+            site.quaternion.copy(site.parent.getWorldQuaternion(new Quaternion()).invert().multiply(turn.multiply(siteWorld)));
+        }
+        site.updateMatrixWorld(true);
+        const entryInSite = site.worldToLocal(entryNode.object.getWorldPosition(new Vector3()));
+        const siteWorld = eye.sub(entryInSite.applyQuaternion(site.getWorldQuaternion(new Quaternion())));
+        site.position.copy(site.parent.worldToLocal(siteWorld));
+        const end = { position: site.position.clone(), quaternion: site.quaternion.clone() };
+        if (!commit) {
+            site.position.copy(before.position);
+            site.quaternion.copy(before.quaternion);
+            site.scale.copy(before.scale);
+        }
+        this.updateMatrixWorld(true);
+        return end;
+    }
+
+    #stepWantDiorama() {
+        const want = this.#wantDiorama;
+        if (!want || this.#pendingOpen || this.#flights.some((flight) => flight.open || (flight.object && this.#dioramaFrameOf(flight.object)))) return;
+        if (!want.on) {
+            if (this.#modes.diorama) this.toggleDiorama(this.#visitor().origin.y);
+            this.#wantDiorama = null;
+            return;
+        }
+        if (!this.#modes.diorama) {
+            if (this.canDiorama) this.toggleDiorama(this.#visitor().origin.y);
+            return;
+        }
+        if (this.#modes.progress < 1) return;
+        if (want.turnTo && !want.turned) {
+            want.turned = true;
+            const site = this.#nodes.get(want.turnTo)?.object;
+            const wheel = this.#dioramaFrames.get(this.#dioramaNode)?.wheel;
+            const slot = site && (this.#slots.get(site)?.position ?? site.position);
+            if (wheel && slot) this.#transform(wheel, { quaternion: new Quaternion().setFromAxisAngle(UP, -Math.atan2(slot.x, slot.z)).toArray(), durationS: 3 });
+        }
+        if (this.flipped !== want.flipped) {
+            if (this.canFlip) this.flip();
+            else if (want.flipped) return;
+        }
+        this.#wantDiorama = null;
+    }
+
+    #dioramaFrameOf(object) {
+        for (const frame of this.#dioramaFrames.values()) if (frame.site === object) return frame;
+        return null;
     }
 
     #stepPendingOpen(camera) {
         const pending = this.#pendingOpen;
         if (!pending) return;
-        const { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, wheelNode } = pending;
+        const { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode } = pending;
         if (!splatNode.splats?.ready) {
+            this.#ensureLoaded(splatNode);
             this.#showLoading(proxyNode ?? splatNode, camera);
             return splatNode.prepare(camera);
         }
@@ -699,7 +804,7 @@ export class World extends Group {
             other.scale.copy(slot.scale);
         }
         if (!this.#slots.has(site)) this.#slots.set(site, { position: site.position.clone(), scale: site.scale.clone() });
-        this.#openSite(node, { site, splatNode, entryNode, radiusM, wheelNode, proxyNode }, durationS);
+        this.#openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode }, durationS);
     }
 
     #showLoading(shownNode, camera) {
@@ -735,18 +840,9 @@ export class World extends Group {
         if (proxyNode.splats) proxyNode.splats.gather = null;
     }
 
-    #openSite(node, { site, splatNode, entryNode, radiusM, wheelNode, proxyNode }, durationS) {
-        this.updateMatrixWorld(true);
-        const camera = this.#ctx.camera;
-        camera.updateMatrixWorld(true);
-        const eye = camera.getWorldPosition(new Vector3());
-        const entryInSite = site.worldToLocal(entryNode.object.getWorldPosition(new Vector3()));
-        const parentScale = site.parent.matrixWorld.getMaxScaleOnAxis();
-        site.scale.setScalar(1 / parentScale);
-        site.updateMatrixWorld(true);
-        const siteWorld = eye.clone().sub(entryInSite.applyQuaternion(site.getWorldQuaternion(new Quaternion())));
-        site.position.copy(site.parent.worldToLocal(siteWorld));
-        this.updateMatrixWorld(true);
+    #openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode }, durationS) {
+        this.#ctx.camera.updateMatrixWorld(true);
+        this.#siteAt(site, entryNode, face, true);
         const scale = site.scale.toArray();
         this.#fly(
             node,

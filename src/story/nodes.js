@@ -563,12 +563,15 @@ class AudioNode extends NodeBase {
     element = null;
     sound = null;
     #wasPlaying = false;
+    #fromStart = true;
 
     play() {
         if (!this.element) this.#create();
-        if (this.element.ended) return;
+        if (this.element.ended || this.#pastEnd()) return;
+        if (this.#fromStart && this.props.startS) this.element.currentTime = this.props.startS;
+        this.#fromStart = false;
         this.sound.context.resume();
-        this.element.play().catch((err) => console.warn(`Could not play ${this.def.id}:`, err));
+        this.element.play().catch((err) => err.name !== 'AbortError' && console.warn(`Could not play ${this.def.id}:`, err));
     }
 
     resume() {
@@ -582,9 +585,14 @@ class AudioNode extends NodeBase {
 
     stop() {
         this.#wasPlaying = false;
+        this.#fromStart = true;
         if (!this.element) return;
         this.element.pause();
         this.element.currentTime = 0;
+    }
+
+    #pastEnd() {
+        return this.props.endS != null && !this.#fromStart && this.element.currentTime >= this.props.endS;
     }
 
     dispose() {
@@ -611,6 +619,13 @@ class AudioNode extends NodeBase {
         this.sound.setVolume(p.volume ?? 1);
         this.object.add(this.sound);
         this.element.addEventListener('ended', () => this.ctx.emit(this.def.id, 'ended'));
+        if (p.endS != null)
+            this.element.addEventListener('timeupdate', () => {
+                if (this.element.paused || this.element.currentTime < p.endS) return;
+                this.element.pause();
+                this.#wasPlaying = false;
+                this.ctx.emit(this.def.id, 'ended');
+            });
     }
 }
 
