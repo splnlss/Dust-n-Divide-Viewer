@@ -89,19 +89,26 @@ export class TileEffects {
     skyHorizon = uniform(new Color(0.3, 0.2, 0.11));
     skyGround = uniform(new Color(0.1, 0.065, 0.035));
     clay = uniform(new Color(0.3, 0.21, 0.14));
+    #graphs = {};
 
     constructor(capture) {
         this.capture = capture;
     }
 
     material(original) {
-        const { NodeMaterial, keys } = KINDS[original.isMeshBasicMaterial ? 0 : 1];
+        const standard = !original.isMeshBasicMaterial;
+        const { NodeMaterial, keys } = KINDS[standard ? 1 : 0];
         const parameters = { side: DoubleSide };
         for (const key of keys) if (original[key] !== undefined) parameters[key] = original[key];
         const material = new NodeMaterial(parameters);
         const isRiver = /river/i.test(original.name ?? '');
         material.name = original.name;
+        Object.assign(material, (this.#graphs[`${standard}-${isRiver}`] ??= this.#graph(standard, isRiver)));
+        return material;
+    }
 
+    #graph(standard, isRiver) {
+        const nodes = {};
         const fx = this.crumble;
         const rest = modelWorldMatrix.mul(vec4(positionGeometry, 1)).xyz;
         const whileCrumbling = (fallback, value) =>
@@ -135,7 +142,7 @@ export class TileEffects {
         const fromCenter = rest.sub(this.sculptCenter);
         const domeHeight = sqrt(this.sculptRadius.mul(this.sculptRadius).sub(dot(fromCenter.xz, fromCenter.xz)).max(0));
         const smooth = vec3(rest.x, mix(this.sculptRim, this.sculptCenter.y.add(domeHeight), SCULPT_START_HEIGHT), rest.z);
-        material.positionNode = Fn(() => {
+        nodes.positionNode = Fn(() => {
             const local = positionLocal.toVar();
             If(this.sculpt.lessThan(1), () => {
                 local.assign(modelWorldMatrixInverse.mul(vec4(mix(smooth, rest, shaped), 1)).xyz);
@@ -180,14 +187,14 @@ export class TileEffects {
         const formed = varying(shaped);
         const painted = mix(this.clay, materialColor.rgb, smoothstep(0.55, 1, formed));
         const watered = isRiver ? mix(this.riverbed, this.riverWater, flowed) : painted;
-        material.colorNode = vec4(mix(watered, layer.rgb, cover).mul(this.tint).mul(this.exposure), materialColor.a);
+        nodes.colorNode = vec4(mix(watered, layer.rgb, cover).mul(this.tint).mul(this.exposure), materialColor.a);
         const moundNormal = normalize(mix(vec3(0, 1, 0), normalize(varying(fromCenter)), SCULPT_START_HEIGHT));
         const sphereNormal = normalize(cameraViewMatrix.mul(vec4(moundNormal, 0)).xyz);
-        material.normalNode = normalize(mix(sphereNormal, normalView, formed));
-        material.maskNode = whole.or(notDustYet.and(onOpenCrack.not()).and(rigid)).and(distance.lessThan(revealCut)).and(this.opacity.greaterThan(0));
-        material.outputNode = this.fadeToBackground();
-        if (material.isMeshStandardMaterial) material.emissiveNode = this.edgeColor.mul(revealEdge);
-        return material;
+        nodes.normalNode = normalize(mix(sphereNormal, normalView, formed));
+        nodes.maskNode = whole.or(notDustYet.and(onOpenCrack.not()).and(rigid)).and(distance.lessThan(revealCut)).and(this.opacity.greaterThan(0));
+        nodes.outputNode = this.fadeToBackground();
+        if (standard) nodes.emissiveNode = this.edgeColor.mul(revealEdge);
+        return nodes;
     }
 
     fadeToBackground() {

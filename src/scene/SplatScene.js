@@ -2,6 +2,8 @@ import { RangeAllocator } from './RangeAllocator.js';
 import { fetchJson, loadSogBundle, loadSogChunk, unlog } from './sog.js';
 import { PLY_BATCH, readBody } from './ply.js';
 const FileState = { Idle: 0, Loading: 1, Fetched: 2, Loaded: 3 };
+const FETCH_TRIES = 6;
+const RETRY_FIRST_MS = 1000;
 
 export const defaultSceneOptions = { budget: 2_000_000, lodBase: 5, lodMult: 3, gazePenalty: 3, maxConcurrent: 3, finestLod: 0 };
 export class SplatScene {
@@ -127,7 +129,7 @@ export class SplatScene {
         return scene;
     }
     newFile(url, count) {
-        return { url, count, state: FileState.Idle, base: -1, pinned: false, neededGen: -1, renderedGen: -1, priority: 0, lastNeeded: 0, src: null, abort: null, failed: false };
+        return { url, count, state: FileState.Idle, base: -1, pinned: false, neededGen: -1, renderedGen: -1, priority: 0, lastNeeded: 0, src: null, abort: null, failed: false, tries: 0, retryAtMs: 0 };
     }
     allocLeaves(n, levels) {
         this.numLeaves = n;
@@ -256,10 +258,11 @@ export class SplatScene {
                 },
                 (err) => {
                     file.state = FileState.Idle;
-                    if (err?.name !== 'AbortError') {
-                        file.failed = true;
-                        console.warn(`Failed to load chunk ${file.url}`, err);
-                    }
+                    if (err?.name === 'AbortError') return;
+                    file.tries++;
+                    file.failed = file.tries >= FETCH_TRIES;
+                    file.retryAtMs = performance.now() + RETRY_FIRST_MS * 2 ** (file.tries - 1);
+                    console.warn(file.failed ? `Gave up on chunk ${file.url}` : `Failed to load chunk ${file.url}, retrying`, err);
                 },
             )
             .finally(() => {
@@ -267,6 +270,9 @@ export class SplatScene {
                 if (file !== this.envFile) this.loading--;
                 this.stateDirty = true;
             });
+    }
+    #canFetch(file) {
+        return !file.failed && performance.now() >= file.retryAtMs;
     }
     existingLevel(leaf, level) {
         const L = this.levels;
@@ -388,6 +394,7 @@ export class SplatScene {
     stream(maxUploads) {
         let uploads = 0;
         if (this.envFile?.state === FileState.Fetched && this.tryUpload(this.envFile)) uploads++;
+        if (this.envFile?.state === FileState.Idle && this.#canFetch(this.envFile)) this.startFetch(this.envFile);
         const gen = this.selectionGen;
         let reserved = 0;
         for (const f of this.files) {
@@ -398,7 +405,7 @@ export class SplatScene {
         for (const file of this.order) {
             if (file.state === FileState.Fetched && uploads < maxUploads) {
                 if (this.tryUpload(file)) uploads++;
-            } else if (file.state === FileState.Idle && !file.failed && this.loading < this.options.maxConcurrent) {
+            } else if (file.state === FileState.Idle && this.#canFetch(file) && this.loading < this.options.maxConcurrent) {
                 if (reserved + file.count > this.allocator.capacity) continue;
                 reserved += file.count;
                 this.startFetch(file);
