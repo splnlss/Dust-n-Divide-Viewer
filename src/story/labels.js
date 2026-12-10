@@ -56,3 +56,38 @@ export function titleTextTexture(text, font = 'serif') {
     texture.colorSpace = SRGBColorSpace;
     return texture;
 }
+
+export function placeholderTexture(text) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 576;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#f2ede4';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#d0312d';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, canvas.width - 10, canvas.height - 10);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(canvas.width, canvas.height);
+    ctx.moveTo(canvas.width, 0);
+    ctx.lineTo(0, canvas.height);
+    ctx.stroke();
+    const lines = text.split('\n');
+    const px = 52;
+    ctx.font = `600 ${px}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const top = canvas.height / 2 - ((lines.length - 1) * px * 1.3) / 2;
+    lines.forEach((line, i) => {
+        const y = top + i * px * 1.3;
+        const width = ctx.measureText(line).width;
+        ctx.fillStyle = '#f2ede4';
+        ctx.fillRect(canvas.width / 2 - width / 2 - 16, y - px * 0.65, width + 32, px * 1.3);
+        ctx.fillStyle = '#1a1a1a';
+        ctx.fillText(line, canvas.width / 2, y);
+    });
+    const texture = new CanvasTexture(canvas);
+    texture.colorSpace = SRGBColorSpace;
+    return { texture, aspect: canvas.width / canvas.height };
+}

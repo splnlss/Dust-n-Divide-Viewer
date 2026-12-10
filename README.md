@@ -74,7 +74,8 @@ renderer.setAnimationLoop(() => {
 ```
 
 Tiles use lit glTF materials, so the scene needs lights. A tileset can be revealed, crumbled and faded:
-`reveal` (0–1) grows it outwards from `revealCenter` (world) and `opacity` dithers it out.
+`reveal` (0–1) grows it outwards from `revealCenter` (world) and `opacity` fades it into the sky behind it, staying
+solid, so nothing behind a part-faded tileset shows through it.
 
 `dissolve` (0–1 over `dissolveDurationS`) crumbles it from the rim inwards, around `dissolveCenter` (world): a crack
 front travels from the outermost tile to the centre over three quarters of the duration, splitting the surface into
@@ -97,7 +98,8 @@ splat's coarsest level, which the grains need to aim at it. A haze of large, fai
 streams read as a dust cloud without simulating anything extra.
 
 `GaussianSplats` has three effects of its own: `reveal = { progress, center }` grows the splats in from `center`,
-`vignette = { center, radius, feather }` fades them out beyond `radius` metres, and
+`vignette = { center, radius, feather }` fades them out beyond `radius` metres, `glow` multiplies their exposure, `nearFade = { clearM, fadeM }` hides them within `clearM` metres of the camera and fades them in over
+the next `fadeM`, and
 `focus = { matrix, feather, outsideOpacity, outsideDust, everywhere, dustColor, driftShare, driftOpacity, windMps, amount }` marks a zone of
 interest (`amount` 0–1 blends it in, default 1): `matrix` (world) turns a unit sphere into an ellipsoid, splats inside keep their colours, and splats outside
 turn to dust: `dustColor` (sRGB, default [0.66, 0.56, 0.44]) shaded a little by their own brightness, at `outsideOpacity`
@@ -145,11 +147,11 @@ reverses it. Settings are in `src/config.js`; `fog` and `haze` there fade the sc
 around it (`src/three/DustHaze.js`) that the `wind` carries, so the dust has depth in VR and the far shell moves slower. Add `?focus` to try the zone of interest: drag the yellow ellipsoid's handles to move, rotate
 or stretch it (keys `1`, `2`, `3` switch between them) and set how the splats outside it look with the sliders.
 
-| Device | Look | Move |
-|---|---|---|
-| Mouse + keyboard | left drag | `WASD` / arrows, `Q`/`E` down/up, wheel, right drag pans, `Shift` faster, `[`/`]` speed, `+`/`-` splat budget, double-click to jump there |
-| Touch | one-finger drag | two fingers pan and pinch |
-| Quest controllers | your head | left stick moves, right stick turns and flies, hold the trigger to aim the arc and release to jump, right `B`/`A` raise/lower the splat budget, right grip toggles diorama |
+| Device            | Look            | Move                                                                                                                                                                       |
+| ----------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Mouse + keyboard  | left drag       | `WASD` / arrows, `Q`/`E` down/up, wheel, right drag pans, `Shift` faster, `[`/`]` speed, `+`/`-` splat budget, double-click to jump there                                  |
+| Touch             | one-finger drag | two fingers pan and pinch                                                                                                                                                  |
+| Quest controllers | your head       | left stick moves, right stick turns and flies, hold the trigger to aim the arc and release to jump, right `B`/`A` raise/lower the splat budget, right grip toggles diorama |
 
 `demo/standalone.html` is the viewer without three.js, kept as the performance reference.
 
@@ -174,9 +176,12 @@ world.start();
 // input: world.next(), world.back(), world.goToStoryPoint(id), world.select(world.pick(raycaster)); world.steps lists the sequence
 ```
 
+`load` waits for the nodes that are shown and those with `props.preload`, with `waitForTiles` (true) for the shown
+tilesets' detail too, then compiles the shaders of what is shown, so the first frames after `start` do not stall.
+
 Each `GaussianSplat` node keeps GPU room for twice its largest draw budget (the higher of `options.budget`,
 `options.xrBudget` and its own `props.budget`), not the standalone viewer's fixed pool, so a story with several splats
-fits in Firefox and on a Quest.
+fits in Firefox and on a Quest. `props.maxBudget` sets that largest budget instead, for a small splat such as a proxy.
 
 A story point's `props.wind = { direction, minMps, maxMps, gustsHz }` is the scene wind there: it blows along
 `direction` and gusts between `minMps` and `maxMps`, a few times a minute by default (`gustsHz` 0.15), and eases in from
@@ -191,14 +196,20 @@ app's own background and floor grid. A `focus` `ShaderEffect` on a splat is a zo
 position, rotation and scale are the ellipsoid's centre, orientation and radii, so `transform` moves it, and its
 uniforms are `amount`, `feather`, `outsideOpacity`, `outsideDust`, `everywhere`, `driftShare`, `driftOpacity` and
 `windMps`; it fades out in diorama
-mode. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
+mode. A `nearfade` `ShaderEffect` (uniforms `clearM`, `fadeM`, in the effect node's units) clears the splats around the camera,
+outside diorama mode. A `transform` action can take `keys`, a list of `{ atS, position, quaternion, scale }`, instead of
+one end pose, to follow a path. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
 sky to dark space and in the dot grid, `world.floor` says where the grid lies (`y` is null without `floorY`, for the
 viewer's own floor) and how much to scale it, and tilesets fade into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
 small, as a diorama, into the full-size scene around the camera: the group is scaled to full size and placed so the
 `entry` node is where the camera is, and the `gather` blend runs backwards from the diorama over `durationS`; it never
-moves the camera; `radiusM` is the share of the scene that unfolds, around the group's origin. With `wheel` naming a
-group the splat's group sits on, the wheel first turns at `turnDegPerS` (100) until the splat's group is in front.
-Diorama mode afterwards shrinks the scene back to the spot and scale it opened from, and each toggle emits `diorama`
+moves the camera; `radiusM` is the share of the scene that unfolds, around the group's origin. It opens where the
+group stands, once the splat has loaded: the open flight loads it if needed and waits for its coarsest level. While it waits,
+the proxy (or the splat) pulses brighter and a pulsing "Loading…" label floats above it. With
+`proxy` naming a small splat in the same group, drawn in the splat's place while it is small, the proxy stays shown
+while the splat loads and is swapped for it when the scene unfolds; back in diorama mode the proxy takes over again
+once the scene has shrunk into its spot, and opening another site frees the splat. Diorama mode afterwards shrinks the scene back to the spot and scale it opened from; with `wheel` naming
+a group the splat's group sits on, the wheel is turned so that spot is the one nearest the viewer, and each toggle emits `diorama`
 or `scene` on the story point for rules to show or hide the rest of the model. An `Annotation` with
 `style: "dust"` is a title: its text, in the `font` family the app loads before the story starts, floats `textOffsetM`
 in front of a dust smudge (`src/three/DustSmudge.js`), a shader whose edge slowly billows;
@@ -207,28 +218,51 @@ dust-divide repo) plays filmed people as a moving 3D surface (`src/three/VideoRe
 camera ray at its depth, `squash` (0.35) compresses that depth around the people's centre, and triangles that jump more
 than `tearM` (0.08) or fall outside the matte are dropped. The node's origin is the people's median point; `play` and
 `stop` start and pause it, and it loops unless `loop` is false. Without `src` it draws a placeholder plane of `sizeM` with
-its `placeholder` text. Either way it is hidden in diorama mode. A `Trigger` (`shape` `sphere` with `radiusM`, or `box` with
+its `placeholder` text. Either way it is hidden in diorama mode. With `audio` it plays that sound from the node, kept
+within 0.15 s of the video; it fires `ended` when a video that doesn't loop finishes, and `resume` plays it again only if
+it was playing when last stopped. `squash` (0.35) scales its depth about the pack's pivot (1 keeps the measured depth).
+A `Model` loads a `.glb` (meshopt-compressed ones too); `look: "dark"` repaints every surface in dark earth tones by its
+brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `Audio` streams `src` from the first `play`: with
+`placement: "camera"` it is heard as is, otherwise from the node, `refDistanceM` and `rolloff` setting how it fades with
+distance; `pause` holds its place, `resume` plays it again only if it was playing when last paused, `stop` rewinds it (once it has ended, only after `stop` does `play` start it again), it fires `ended` when done, and `volume` and `loop` apply.
+A `VideoPlane` is the same with a picture: a flat screen `widthM` wide (and `heightM`, or the video's aspect) showing
+`src`, its sound coming from the screen unless `muted`; it is hidden in diorama mode. A `Trigger` (`shape` `sphere` with `radiusM`, or `box` with
 `sizeM`) fires `enter` when the viewer's feet (the eye less `options.eyeHeight`) come inside it and `exit` when they
 leave, only while it is shown and not in diorama mode, and with `once` only the first time; `look: "ring"` turns a
 sphere into a circle of `radiusM` lying flat at its centre, so put that on the ground, and the viewer is inside while over it at any
-height.
+height. A `Turntable` draws a flat ring of `radiusM` (and `widthM`, 0.5% of that) lying at its origin, faded by its `opacity` uniform;
+`world.pickTurntable(raycaster)` gives the nearest shown one the ray hits (within 5% of `radiusM` of the ring, or 3° as seen
+from the ray's start, while its `opacity` is at least 0.5) and where, as `{ node, at }`,
+`node.angleAt(raycaster)` gives the angle the ray points to around it, `node.turn(deltaRad)` turns its `target` node (or
+each of a list of them) by that much about the vertical of its parent, and `node.hovered` lights it up. Call `node.grab()` when a drag starts and `node.release()` when it ends: the ring keeps turning at
+the speed it was dragged at and slows to a stop over about `dampS` (0.6) seconds, unless it was held still before letting go. A `Hotspot`'s `label` is `options.linkLabelHeight` (0.16) tall in the hotspot's own units, so it shrinks with a diorama, but never
+less than `options.linkLabelMinDeg` (1.5°) as seen from the camera, so it stays readable from afar and in diorama mode.
+
+A `Placeholder` stands in for something still to come: a crossed-out ground plane `sizeM` wide with a crossed-out card
+standing on it, both carrying its `text`, and with `boxM` (width, height, depth) a red box outline standing on it, such as
+a vehicle still to come; without `under` it is hidden in diorama mode. With `under` set to a splat it is that splat's underside: placed upside down
+beneath it, it follows the splat into diorama mode. There `world.canFlip` is true, and `world.flip()` turns the diorama
+over about a level axis across the view, in `options.diorama.turnS` (2) seconds, so the underside comes up; called again
+it turns back, and leaving diorama mode turns it back too. `world.flipped` says which way up it is, the story point gets
+`flip` and `unflip` events, and while flipped `pickDiorama` gives nothing.
 
 ## Transitions
 
 `src/transitions/` holds the transitions as plain modules, so the App and the Editor play them the same way:
 
 - `moves.js`: poses sampled over time (`done(elapsedS)`, `sample(elapsedS)`).
-  - `FlightPath`: key poses.
-  - `CameraMove`: one zoom-and-pan from the current view to a pose or a framing, optionally scaling a world node so the viewer shrinks into a diorama.
-  - `OrbitMove`: circles the camera around a point.
-  - `FlipMove`: turns a node over around a pivot.
-  - `FadeCut`: fades out, cuts to a pose and fades back in.
+    - `FlightPath`: key poses.
+    - `CameraMove`: one zoom-and-pan from the current view to a pose or a framing, optionally scaling a world node so the viewer shrinks into a diorama.
+    - `OrbitMove`: circles the camera around a point.
+    - `FlipMove`: turns a node over around a pivot.
+    - `FadeCut`: fades out, cuts to a pose and fades back in.
 - `ScreenFade.js`: a camera-locked quad for fading to a colour and closing an iris; it works the same in VR.
 - `BoxParticles.js`: snow, rain, air dust and wind streaks, wrapping inside a box on the GPU. With `radiusM` the particles fill a
   dome of that radius over the box's floor and fade out towards its rim; `soft` draws them as soft round flakes.
 - `LineReveal.js`: polylines drawn on by `progress`, with a bright head, for rivers.
 
 The splat and tileset classes carry the shader side:
+
 - `GaussianSplats.disperse = { origin, radius, progress, durationS, wind, gravity, mode }` breaks a splat apart. In `crumble` mode the edges go first and fall; in `wind` mode the points blow away downwind.
 - `GaussianSplats.grade = { tint, exposure }` and `Tileset.tint` / `Tileset.exposure` colour the scene, for example day to night.
 - `Tileset.setOverlay({ texture, bounds, opacity })` lays an image over the tiles from above.

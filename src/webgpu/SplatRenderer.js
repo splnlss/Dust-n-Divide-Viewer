@@ -1,5 +1,5 @@
 import { invert, mat4, multiply, transformPoint } from '../math.js';
-import { GATHER_WGSL } from './gather.js';
+import { GATHER_TURN_WGSL, GATHER_WGSL } from './gather.js';
 const BYTES_PER_SPLAT = 32;
 const BYTES_PER_DRAW = 12;
 const DECODE_PARAMS_BYTES = 48 + 256 * 16;
@@ -231,7 +231,7 @@ export class SplatRenderer {
             compute('decode', decodeSrc, 'main', decodeLayout),
             compute('decode ply', plySrc, 'main', layout([un(0), ro(1), rw(2), rw(3)])),
             compute('expand', expandSrc, 'main', expandLayout),
-            compute('key', stage(sortSrc, 0) + GATHER_WGSL, 'key', keyLayout),
+            compute('key', stage(sortSrc, 0) + GATHER_TURN_WGSL + GATHER_WGSL, 'key', keyLayout),
             compute('scatter', stage(sortSrc, 2), 'scatter', scatterLayout),
             compute('tiebreak', stage(sortSrc, 3), 'tiebreak', tiebreakLayout, { NUM_BINS: this.sortBins, MAX_RUN: Math.max(2, this.tieBreak) }),
             ...['sumA', 'sumB', 'scanTop', 'scanB', 'scanC'].map((e) => compute(e, prefixCode, e, prefixLayout, prefixConst)),
@@ -375,7 +375,7 @@ export class SplatRenderer {
             if (value instanceof GPUBuffer || value instanceof GPUTexture || value instanceof GPUQuerySet) value.destroy();
         }
         this.underlayDepth?.texture.destroy();
-        for (const slot of this.decodeSlots.splice(0)) for (const value of [slot.params, ...slot.textures]) value.destroy();
+        for (const slot of this.decodeSlots.splice(0)) for (const value of [slot.params, ...slot.textures]) value?.destroy();
         for (const pick of this.pickRequests.splice(0)) pick.resolve(null);
     }
     hitTest(ray) {
@@ -751,7 +751,7 @@ export class SplatRenderer {
             }
             pass.end();
         }
-        for (let first = 0; draws && first < nViews; ) {
+        for (let first = 0; draws && first < nViews;) {
             let end = first + 1;
             while (end < nViews && frame.views[end].clear === false && !frame.views[end].ownPass) end++;
             const underlay = depth && frame.views[first].colorSource && frame.views[first].depthSource;

@@ -1,19 +1,14 @@
-import { BufferAttribute, BufferGeometry, DoubleSide, LinearFilter, Mesh, MeshBasicNodeMaterial, SRGBColorSpace, Sphere, Texture, Vector2, Vector3, Vector4, VideoTexture } from 'three/webgpu';
+import { BufferAttribute, BufferGeometry, DoubleSide, Mesh, MeshBasicNodeMaterial, Sphere, Vector2, Vector3, Vector4 } from 'three/webgpu';
 import { abs, clamp, float, max, positionGeometry, sRGBTransferOETF, texture, uniform, varying, vec2, vec3 } from 'three/tsl';
+import { VideoFrames } from './VideoFrames.js';
 
 const GRID = [256, 272];
 const DETAIL_RANGE_M = 0.04;
-// Firefox's WebGPU copyExternalImageToTexture rejects video elements, so frames go through an ImageBitmap there
-const VIDEO_NEEDS_BITMAP = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent);
 
 export class VideoRelief extends Mesh {
     #video;
-    #texture;
+    #frames;
     #opacity = uniform(1);
-    #frameTimeS = -1;
-    #copying = false;
-    #bitmaps = [];
-    #disposed = false;
 
     static async load(packUrl, options = {}) {
         const response = await fetch(packUrl);
@@ -24,18 +19,16 @@ export class VideoRelief extends Mesh {
 
     constructor(pack, videoUrl, { squash = 0.35, tearM = 0.08, loop = true } = {}) {
         const video = Object.assign(document.createElement('video'), { muted: true, loop, playsInline: true, crossOrigin: 'anonymous', preload: 'auto', src: videoUrl });
-        const map = VIDEO_NEEDS_BITMAP ? new Texture() : new VideoTexture(video);
+        const frames = new VideoFrames(video);
         // three's WebGPU renderer only takes sRGB video, so data layers are re-encoded after sampling to get their raw values back
-        map.colorSpace = SRGBColorSpace;
-        map.minFilter = map.magFilter = LinearFilter;
-        map.generateMipmaps = false;
+        const map = frames.texture;
         const material = new MeshBasicNodeMaterial({ side: DoubleSide, fog: false });
         super(gridGeometry(...GRID), material);
         this.frustumCulled = false;
         this.#video = video;
-        this.#texture = map;
+        this.#frames = frames;
         this.pack = pack;
-        if (VIDEO_NEEDS_BITMAP) this.onBeforeRender = () => this.#copyFrame();
+        this.onBeforeRender = () => frames.update();
 
         const rects = pack.layout_rects_xywh;
         const [packW, packH] = pack.packed_size;
@@ -76,27 +69,16 @@ export class VideoRelief extends Mesh {
         material.opacityNode = this.#opacity;
     }
 
-    async #copyFrame() {
-        const video = this.#video;
-        if (this.#copying || video.readyState < 2 || video.currentTime === this.#frameTimeS) return;
-        this.#copying = true;
-        this.#frameTimeS = video.currentTime;
-        const bitmap = await createImageBitmap(video).catch(() => null);
-        this.#copying = false;
-        if (!bitmap) return;
-        if (this.#disposed) return bitmap.close();
-        this.#bitmaps.push(bitmap);
-        if (this.#bitmaps.length > 3) this.#bitmaps.shift().close();
-        this.#texture.image = bitmap;
-        this.#texture.needsUpdate = true;
-    }
-
     get opacity() {
         return this.#opacity.value;
     }
     set opacity(value) {
         this.#opacity.value = value;
         this.material.transparent = value < 1;
+    }
+
+    get video() {
+        return this.#video;
     }
 
     get playing() {
@@ -116,14 +98,12 @@ export class VideoRelief extends Mesh {
     }
 
     dispose() {
-        this.#disposed = true;
         this.#video.pause();
         this.#video.removeAttribute('src');
         this.#video.load();
-        this.#texture.dispose();
+        this.#frames.dispose();
         this.geometry.dispose();
         this.material.dispose();
-        for (const bitmap of this.#bitmaps.splice(0)) bitmap.close();
     }
 }
 

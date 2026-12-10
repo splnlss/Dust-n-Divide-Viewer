@@ -1,6 +1,6 @@
 import { Matrix4, Quaternion, Vector3 } from 'three/webgpu';
 
-const EASINGS = { linear: (t) => t, smooth: (t) => t * t * (3 - 2 * t) };
+const EASINGS = { linear: (t) => t, in: (t) => t * t, smooth: (t) => t * t * (3 - 2 * t) };
 
 function fill(keys, name) {
     const values = keys.map((key) => key[name] ?? null);

@@ -8,9 +8,12 @@ export class ModeSwitch {
     #to = new Vector3();
     #radiusM = 1;
     #scale = null;
+    #turnShare = 0;
+    turnTarget = 0;
+    turnAxis = new Vector3(1, 0, 0);
 
-    constructor({ radiusM = 0.5, distanceM = 0.9, belowEyeM = 0.65, durationS = 2, spread = 1.5 } = {}) {
-        this.options = { radiusM, distanceM, belowEyeM, durationS, spread };
+    constructor({ radiusM = 0.5, distanceM = 0.9, belowEyeM = 0.65, durationS = 2, spread = 1.5, turnS = 2 } = {}) {
+        this.options = { radiusM, distanceM, belowEyeM, durationS, spread, turnS };
     }
 
     get diorama() {
@@ -23,6 +26,7 @@ export class ModeSwitch {
 
     toggle({ camera, center, sceneRadiusM, floorY, to = null, scale = null }) {
         this.mode = this.diorama ? 'scene' : 'diorama';
+        this.turnTarget = 0;
         if (!this.diorama || this.progress > 0) return;
         this.#from.copy(center);
         this.#radiusM = sceneRadiusM;
@@ -37,6 +41,18 @@ export class ModeSwitch {
         this.#to.y = eye.y - belowEyeM;
     }
 
+    reset() {
+        this.mode = 'scene';
+        this.progress = 0;
+        this.turnTarget = 0;
+        this.#turnShare = 0;
+    }
+
+    get turnRad() {
+        const t = this.#turnShare;
+        return Math.PI * t * t * (3 - 2 * t);
+    }
+
     follow({ to, scale }) {
         this.#to.copy(to);
         this.#scale = scale;
@@ -45,10 +61,12 @@ export class ModeSwitch {
     update(dtS) {
         const step = dtS / this.options.durationS;
         this.progress = this.diorama ? Math.min(1, this.progress + step) : Math.max(0, this.progress - step);
+        const turnStep = dtS / this.options.turnS;
+        this.#turnShare = this.turnTarget > this.#turnShare ? Math.min(this.turnTarget, this.#turnShare + turnStep) : Math.max(this.turnTarget, this.#turnShare - turnStep);
     }
 
     get gather() {
         if (this.progress <= 0) return null;
-        return { progress: this.progress, from: this.#from, to: this.#to, radiusM: this.#radiusM, scale: this.#scale ?? this.options.radiusM / this.#radiusM, spread: this.options.spread };
+        return { progress: this.progress, from: this.#from, to: this.#to, radiusM: this.#radiusM, scale: this.#scale ?? this.options.radiusM / this.#radiusM, spread: this.options.spread, turnRad: this.turnRad, turnAxis: this.turnAxis };
     }
 }

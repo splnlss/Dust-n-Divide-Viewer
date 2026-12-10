@@ -21,7 +21,6 @@ import {
     positionGeometry,
     positionLocal,
     positionWorld,
-    screenCoordinate,
     smoothstep,
     step,
     uniform,
@@ -158,7 +157,6 @@ export class TileEffects {
         const revealEdge = float(1)
             .sub(smoothstep(0, EDGE_WIDTH, revealCut.sub(distance)))
             .mul(step(this.reveal, 0.999));
-        const dither = hash(screenCoordinate.x.add(screenCoordinate.y.mul(1931)));
         const whole = fx.time.lessThanEqual(0);
         const notDustYet = fx.time.lessThan(crackTimes.w);
         const apart = blendedIds.sub(flatIds).abs().greaterThan(vec3(SAME_ID));
@@ -186,7 +184,7 @@ export class TileEffects {
         const moundNormal = normalize(mix(vec3(0, 1, 0), normalize(varying(fromCenter)), SCULPT_START_HEIGHT));
         const sphereNormal = normalize(cameraViewMatrix.mul(vec4(moundNormal, 0)).xyz);
         material.normalNode = normalize(mix(sphereNormal, normalView, formed));
-        material.maskNode = whole.or(notDustYet.and(onOpenCrack.not()).and(rigid)).and(distance.lessThan(revealCut)).and(dither.lessThan(this.opacity));
+        material.maskNode = whole.or(notDustYet.and(onOpenCrack.not()).and(rigid)).and(distance.lessThan(revealCut)).and(this.opacity.greaterThan(0));
         material.outputNode = this.fadeToBackground();
         if (material.isMeshStandardMaterial) material.emissiveNode = this.edgeColor.mul(revealEdge);
         return material;
@@ -199,7 +197,7 @@ export class TileEffects {
         const lit = smoothstep(this.shadowLine.sub(this.shadowFeather), this.shadowLine, dot(positionWorld, this.shadowNormal)).mul(aboveRest);
         const aboveShadow = select(this.shadowOn.greaterThan(0.5), lit, float(1));
         const behind = skyColor({ zenith: this.skyZenith, horizon: this.skyHorizon, ground: this.skyGround }, normalize(positionWorld.sub(cameraPosition)));
-        return vec4(mix(behind, output.rgb, withinEdge.mul(aboveShadow)), 1);
+        return vec4(mix(behind, output.rgb, withinEdge.mul(aboveShadow).mul(this.opacity)), 1);
     }
 
     apply(scene) {

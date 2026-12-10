@@ -1,20 +1,64 @@
-import { CircleGeometry, DoubleSide, Group, Mesh, MeshBasicMaterial, PlaneGeometry, RingGeometry, SRGBColorSpace, Sphere, SphereGeometry, Sprite, SpriteNodeMaterial, TextureLoader, Vector3 } from 'three/webgpu';
+import {
+    Audio,
+    AudioListener,
+    BoxGeometry,
+    CircleGeometry,
+    Color,
+    DoubleSide,
+    EdgesGeometry,
+    Group,
+    LineBasicMaterial,
+    LineSegments,
+    Matrix4,
+    Mesh,
+    MeshBasicMaterial,
+    MeshStandardMaterial,
+    Plane,
+    PlaneGeometry,
+    PositionalAudio,
+    Quaternion,
+    RingGeometry,
+    Sphere,
+    SphereGeometry,
+    Sprite,
+    SpriteNodeMaterial,
+    SRGBColorSpace,
+    TextureLoader,
+    Vector3,
+    VideoTexture,
+} from 'three/webgpu';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { GaussianSplats } from '../three/GaussianSplats.js';
 import { Tileset } from '../three/Tileset.js';
-import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, titleTextTexture } from './labels.js';
+import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, placeholderTexture, titleTextTexture } from './labels.js';
 import { DustSmudge } from '../three/DustSmudge.js';
+import { VideoFrames } from '../three/VideoFrames.js';
 import { VideoRelief } from '../three/VideoRelief.js';
 import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 
-const notDrawnYet = new Set(['Model', 'Audio', 'VideoPlane', 'Light', 'CollisionMap', 'WalkableSurface']);
+const notDrawnYet = new Set(['Light', 'CollisionMap', 'WalkableSurface']);
+const DARK_SHADE = new Color(0x15110d);
+const LIGHT_SHADE = new Color(0x5e5144);
+const GLASS_NAME = /glass|window|windshield|windscreen/i;
 const RING_LINE_M = 0.04;
 const RING_LIFT_M = 0.01;
+const TURNTABLE_OPACITY = 0.3;
+const TURNTABLE_HOVER_OPACITY = 0.65;
+const TURNTABLE_VELOCITY_SMOOTH_S = 0.06;
+const TURNTABLE_HELD_STILL_S = 0.08;
+const TURNTABLE_STOP_RAD_PER_S = 0.005;
+const TURNTABLE_GRAB_DEG = 3;
+const TURNTABLE_GRAB_SHARE = 0.05;
+const TURNTABLE_AXIS = new Vector3(0, 1, 0);
+const SOUND_DRIFT_S = 0.15;
+const AUDIO_REF_DISTANCE_M = 1.5;
 const POOL_PER_BUDGET = 2;
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
-const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus'];
+const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
 
 class NodeBase {
     disposed = false;
@@ -39,6 +83,7 @@ class NodeBase {
 
 class SplatNode extends NodeBase {
     splats = null;
+    #loadId = 0;
 
     constructor(def, ctx) {
         super(def, ctx);
@@ -47,10 +92,11 @@ class SplatNode extends NodeBase {
     }
 
     get maxBudget() {
-        return Math.max(this.ctx.options.budget, this.ctx.options.xrBudget, this.props.budget ?? 0);
+        return this.props.maxBudget ?? Math.max(this.ctx.options.budget, this.ctx.options.xrBudget, this.props.budget ?? 0);
     }
 
     async load() {
+        const loadId = ++this.#loadId;
         const splats = new GaussianSplats(this.ctx.renderer, { budget: this.#budget(), maxBudget: this.maxBudget, capacity: this.maxBudget * POOL_PER_BUDGET, finestLod: this.finestLod });
         try {
             await splats.load(this.ctx.assetUrl(this.props.src));
@@ -58,7 +104,7 @@ class SplatNode extends NodeBase {
             splats.dispose();
             throw err;
         }
-        if (this.disposed) return splats.dispose();
+        if (this.disposed || loadId !== this.#loadId) return splats.dispose();
         splats.rotation.set(0, 0, 0);
         this.object.add(splats);
         this.splats = splats;
@@ -78,6 +124,14 @@ class SplatNode extends NodeBase {
 
     prepare(camera) {
         this.splats?.prepare(camera);
+    }
+
+    unload() {
+        this.#loadId++;
+        this.splats?.removeFromParent();
+        this.splats?.dispose();
+        this.splats = null;
+        this.loading = null;
     }
 
     #budget() {
@@ -140,6 +194,11 @@ class TilesetNode extends NodeBase {
 }
 
 class HotspotNode extends NodeBase {
+    label = null;
+    labelAspect = 1;
+    #cameraWorld = new Vector3();
+    #labelWorld = new Vector3();
+
     constructor(def, ctx) {
         super(def, ctx);
         const radiusM = this.props.radiusM ?? 0.3;
@@ -149,10 +208,20 @@ class HotspotNode extends NodeBase {
         this.target.userData.node = this;
         this.object.add(this.target);
         if (this.props.label) {
-            const label = labelSprite(this.props.label, this.ctx.options.linkLabelHeight);
-            label.position.y = radiusM + this.ctx.options.linkLabelHeight;
-            this.object.add(label);
+            this.label = labelSprite(this.props.label, 1);
+            this.labelAspect = this.label.scale.x;
+            this.object.add(this.label);
         }
+    }
+
+    update(camera) {
+        if (!this.label) return;
+        const { linkLabelHeight, linkLabelMinDeg } = this.ctx.options;
+        const distanceM = this.#cameraWorld.setFromMatrixPosition(camera.matrixWorld).distanceTo(this.object.getWorldPosition(this.#labelWorld));
+        const scale = this.object.matrixWorld.getMaxScaleOnAxis();
+        const localHeight = Math.max(linkLabelHeight, (2 * distanceM * Math.tan((linkLabelMinDeg * Math.PI) / 360)) / scale);
+        this.label.scale.set(localHeight * this.labelAspect, localHeight, 1);
+        this.label.position.y = (this.props.radiusM ?? 0.3) + localHeight;
     }
 
     hover(on) {
@@ -168,7 +237,7 @@ class AnnotationNode extends NodeBase {
         this.labels = this.props.style === 'dust' ? this.#dust(onCamera) : [this.#label(onCamera)];
         this.object.add(...this.labels, ...(this.smudge ? [this.smudge] : []));
         this.parent = onCamera ? 'camera' : null;
-        this.uniforms = { opacity: this.props.opacity ?? 1 };
+        this.uniforms = { opacity: 1 };
     }
 
     #label(onCamera) {
@@ -266,6 +335,9 @@ class EffectNode extends NodeBase {
             } else if (effect === 'focus' && splats) {
                 const amount = (u.amount ?? 1) * (1 - (this.ctx.dioramaShare ?? 0));
                 splats.focus = amount > 0 ? { matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, driftShare: u.driftShare, driftOpacity: u.driftOpacity, outsideDust: u.outsideDust, everywhere: u.everywhere, windMps: withSceneWind(u.windMps ?? [0, 0, 0], this.ctx), amount } : null;
+            } else if (effect === 'nearfade' && splats) {
+                const fadeM = (u.fadeM ?? 0) * scale;
+                splats.nearFade = fadeM > 0 && !(this.ctx.dioramaShare > 0) ? { clearM: (u.clearM ?? 0) * scale, fadeM } : null;
             } else if (effect === 'disperse' && splats) {
                 const progress = u.progress ?? 0;
                 const gravity = u.gravity ?? 9.8;
@@ -298,7 +370,7 @@ class ParticlesNode extends NodeBase {
     constructor(def, ctx) {
         super(def, ctx);
         this.playing = this.props.autoplay ?? false;
-        this.uniforms = { opacity: this.props.opacity ?? 1 };
+        this.uniforms = { opacity: 1 };
         if (!this.props.from) {
             const p = this.props;
             this.box = new BoxParticles(ctx.renderer, {
@@ -405,7 +477,10 @@ class DatasetNode extends NodeBase {
 
 class VideoNode extends NodeBase {
     relief = null;
+    sound = null;
     #playing = false;
+    #wasPlaying = false;
+    #soundElement = null;
 
     constructor(def, ctx) {
         super(def, ctx);
@@ -419,26 +494,58 @@ class VideoNode extends NodeBase {
         if (this.disposed) return relief.dispose();
         this.relief = relief;
         this.screen.add(relief);
-        if (this.#playing) relief.play();
+        relief.video.addEventListener('ended', () => {
+            this.#playing = false;
+            this.#soundElement?.pause();
+            this.ctx.emit(this.def.id, 'ended');
+        });
+        if (this.#playing) this.play();
     }
 
     play() {
         this.#playing = true;
-        this.relief?.play();
+        if (!this.relief) return;
+        this.relief.play();
+        if (!this.props.audio) return;
+        this.#ensureSound();
+        this.#soundElement.currentTime = this.relief.video.currentTime;
+        this.sound.context.resume();
+        this.#soundElement.play().catch((err) => console.warn(`Could not play ${this.def.id} sound:`, err));
+    }
+
+    resume() {
+        if (this.#wasPlaying && !this.relief?.video.ended) this.play();
     }
 
     stop() {
+        this.#wasPlaying = this.#playing;
         this.#playing = false;
         this.relief?.pause();
+        this.#soundElement?.pause();
     }
 
     render() {
         this.screen.visible = !(this.ctx.dioramaShare > 0);
+        const sound = this.#soundElement;
+        if (!sound || !this.#playing || !this.relief) return;
+        if (Math.abs(sound.currentTime - this.relief.video.currentTime) > SOUND_DRIFT_S) sound.currentTime = this.relief.video.currentTime;
     }
 
     dispose() {
         this.relief?.dispose();
+        this.#soundElement?.pause();
+        this.#soundElement?.removeAttribute('src');
+        this.sound?.disconnect();
         super.dispose();
+    }
+
+    #ensureSound() {
+        if (this.#soundElement) return;
+        this.#soundElement = Object.assign(document.createElement('audio'), { crossOrigin: 'anonymous', preload: 'auto', src: this.ctx.assetUrl(this.props.audio) });
+        this.sound = new PositionalAudio(listenerOn(this.ctx.camera));
+        this.sound.setRefDistance(AUDIO_REF_DISTANCE_M);
+        this.sound.setMediaElementSource(this.#soundElement);
+        this.object.add(this.sound);
     }
 
     #placeholder() {
@@ -449,6 +556,182 @@ class VideoNode extends NodeBase {
         const label = new Mesh(new PlaneGeometry(labelHeightM * aspect, labelHeightM), new MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, side: DoubleSide }));
         label.position.z = 0.01;
         return new Group().add(screen, label);
+    }
+}
+
+class AudioNode extends NodeBase {
+    element = null;
+    sound = null;
+    #wasPlaying = false;
+
+    play() {
+        if (!this.element) this.#create();
+        if (this.element.ended) return;
+        this.sound.context.resume();
+        this.element.play().catch((err) => console.warn(`Could not play ${this.def.id}:`, err));
+    }
+
+    resume() {
+        if (this.#wasPlaying) this.play();
+    }
+
+    pause() {
+        this.#wasPlaying = !!this.element && !this.element.paused;
+        this.element?.pause();
+    }
+
+    stop() {
+        this.#wasPlaying = false;
+        if (!this.element) return;
+        this.element.pause();
+        this.element.currentTime = 0;
+    }
+
+    dispose() {
+        this.stop();
+        this.element?.removeAttribute('src');
+        this.sound?.disconnect();
+        super.dispose();
+    }
+
+    createElement(src) {
+        return Object.assign(document.createElement('audio'), { crossOrigin: 'anonymous', preload: 'auto', loop: this.props.loop ?? false, src });
+    }
+
+    #create() {
+        const p = this.props;
+        this.element = this.createElement(this.ctx.assetUrl(p.src));
+        const listener = listenerOn(this.ctx.camera);
+        this.sound = p.placement === 'camera' ? new Audio(listener) : new PositionalAudio(listener);
+        if (this.sound.setRefDistance) {
+            this.sound.setRefDistance(p.refDistanceM ?? 1);
+            this.sound.setRolloffFactor(p.rolloff ?? 1);
+        }
+        this.sound.setMediaElementSource(this.element);
+        this.sound.setVolume(p.volume ?? 1);
+        this.object.add(this.sound);
+        this.element.addEventListener('ended', () => this.ctx.emit(this.def.id, 'ended'));
+    }
+}
+
+class VideoPlaneNode extends AudioNode {
+    constructor(def, ctx) {
+        super(def, ctx);
+        const widthM = this.props.widthM ?? 1.6;
+        this.screen = new Mesh(new PlaneGeometry(1, 1), new MeshBasicMaterial({ color: 0x222222 }));
+        this.screen.scale.set(widthM, this.props.heightM ?? (widthM * 9) / 16, 1);
+        this.object.add(this.screen);
+    }
+
+    render() {
+        this.screen.visible = !(this.ctx.dioramaShare > 0);
+        this.frames?.update();
+    }
+
+    createElement(src) {
+        const video = Object.assign(document.createElement('video'), { crossOrigin: 'anonymous', preload: 'auto', playsInline: true, loop: this.props.loop ?? false, muted: this.props.muted ?? false, src });
+        if (!this.props.heightM) video.addEventListener('loadedmetadata', () => this.screen.scale.setY((this.screen.scale.x * video.videoHeight) / video.videoWidth));
+        this.frames = new VideoFrames(video);
+        this.screen.material.map = this.frames.texture;
+        this.screen.material.color.set(0xffffff);
+        this.screen.material.needsUpdate = true;
+        return video;
+    }
+}
+
+function listenerOn(camera) {
+    let listener = camera.children.find((child) => child instanceof AudioListener);
+    if (!listener) {
+        listener = new AudioListener();
+        camera.add(listener);
+    }
+    return listener;
+}
+
+class TurntableNode extends NodeBase {
+    targets = [];
+    #plane = new Plane();
+    #normal = new Vector3();
+    #origin = new Vector3();
+    #point = new Vector3();
+    #turn = new Quaternion();
+    #velocityRadPerS = 0;
+    #lastTurnMs = 0;
+    #spinning = false;
+    #lastSpinMs = 0;
+    #hovered = false;
+
+    constructor(def, ctx) {
+        super(def, ctx);
+        this.radiusM = this.props.radiusM ?? 1;
+        this.widthM = this.props.widthM ?? this.radiusM * 0.005;
+        this.uniforms = { opacity: 1 };
+        this.dampS = this.props.dampS ?? 0.6;
+        const material = new MeshBasicMaterial({ color: ctx.options.linkColor, transparent: true, opacity: TURNTABLE_OPACITY, depthWrite: false, side: DoubleSide });
+        this.band = new Mesh(new RingGeometry(this.radiusM - this.widthM / 2, this.radiusM + this.widthM / 2, 128), material);
+        this.band.rotation.x = -Math.PI / 2;
+        this.object.add(this.band);
+    }
+
+    set hovered(on) {
+        this.#hovered = on;
+        this.band.material.color.set(on ? this.ctx.options.linkHoverColor : this.ctx.options.linkColor);
+    }
+
+    render(get) {
+        this.targets = [this.props.target].flat().map(get).filter(Boolean);
+        this.band.material.opacity = (this.#hovered ? TURNTABLE_HOVER_OPACITY : TURNTABLE_OPACITY) * this.uniforms.opacity;
+        this.band.visible = this.uniforms.opacity > 0;
+        if (!this.#spinning) return;
+        const nowMs = performance.now();
+        const dtS = Math.min((nowMs - this.#lastSpinMs) / 1000, 0.1);
+        this.#lastSpinMs = nowMs;
+        this.#rotate(this.#velocityRadPerS * dtS);
+        this.#velocityRadPerS *= Math.exp(-dtS / this.dampS);
+        if (Math.abs(this.#velocityRadPerS) < TURNTABLE_STOP_RAD_PER_S) this.#spinning = false;
+    }
+
+    grab() {
+        this.#spinning = false;
+        this.#velocityRadPerS = 0;
+        this.#lastTurnMs = performance.now();
+    }
+
+    release() {
+        const nowMs = performance.now();
+        if ((nowMs - this.#lastTurnMs) / 1000 > TURNTABLE_HELD_STILL_S) this.#velocityRadPerS = 0;
+        this.#spinning = this.#velocityRadPerS !== 0;
+        this.#lastSpinMs = nowMs;
+    }
+
+    angleAt(raycaster) {
+        const m = this.object.matrixWorld;
+        this.#plane.setFromNormalAndCoplanarPoint(this.#normal.copy(TURNTABLE_AXIS).transformDirection(m), this.#origin.setFromMatrixPosition(m));
+        if (!raycaster.ray.intersectPlane(this.#plane, this.#point)) return null;
+        const distanceM = this.#point.distanceTo(raycaster.ray.origin);
+        const local = this.object.worldToLocal(this.#point.clone());
+        return { angleRad: Math.atan2(local.x, local.z), radius: Math.hypot(local.x, local.z), distanceM, point: this.#point.clone() };
+    }
+
+    hit(raycaster) {
+        if (this.uniforms.opacity < 0.5) return null;
+        const at = this.angleAt(raycaster);
+        if (!at) return null;
+        const slack = Math.max(this.radiusM * TURNTABLE_GRAB_SHARE, (at.distanceM * Math.tan((TURNTABLE_GRAB_DEG * Math.PI) / 180)) / this.object.matrixWorld.getMaxScaleOnAxis());
+        return Math.abs(at.radius - this.radiusM) <= slack ? at : null;
+    }
+
+    turn(deltaRad) {
+        const nowMs = performance.now();
+        const dtS = Math.max((nowMs - this.#lastTurnMs) / 1000, 1e-3);
+        this.#velocityRadPerS += (deltaRad / dtS - this.#velocityRadPerS) * (1 - Math.exp(-dtS / TURNTABLE_VELOCITY_SMOOTH_S));
+        this.#lastTurnMs = nowMs;
+        this.#rotate(deltaRad);
+    }
+
+    #rotate(deltaRad) {
+        this.#turn.setFromAxisAngle(TURNTABLE_AXIS, deltaRad);
+        for (const target of this.targets) target.object.quaternion.premultiply(this.#turn);
     }
 }
 
@@ -491,7 +774,106 @@ class PlainNode extends NodeBase {
     }
 }
 
-const TYPES = { GaussianSplat: SplatNode, Tileset: TilesetNode, Hotspot: HotspotNode, Annotation: AnnotationNode, ShaderEffect: EffectNode, Particles: ParticlesNode, Flight: FlightNode, Dataset: DatasetNode, Video3D: VideoNode, Trigger: TriggerNode };
+class ModelNode extends NodeBase {
+    model = null;
+
+    async load() {
+        const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+        const gltf = await loader.loadAsync(this.ctx.assetUrl(this.props.src));
+        if (this.disposed) return;
+        this.model = gltf.scene;
+        if (this.props.look === 'dark') darken(this.model);
+        if (this.props.look === 'black') blacken(this.model);
+        this.object.add(this.model);
+    }
+
+    render() {
+        if (this.model) this.model.visible = !(this.ctx.dioramaShare > 0);
+    }
+}
+
+function isGlass(mesh) {
+    return mesh.material.opacity < 1 || GLASS_NAME.test(mesh.material.name) || GLASS_NAME.test(mesh.name);
+}
+
+function darken(model) {
+    const glass = new MeshBasicMaterial({ color: 0xa9b1b3, transparent: true, opacity: 0.08, depthWrite: false, side: DoubleSide });
+    const shades = new Map();
+    model.traverse((o) => {
+        if (o.isLine || o.isLineSegments || o.isPoints) o.visible = false;
+        if (!o.isMesh) return;
+        const original = o.material;
+        if (isGlass(o)) {
+            o.material = glass;
+            return;
+        }
+        const c = original.color ?? new Color(0.5, 0.5, 0.5);
+        const shade = Math.round((original.map ? 0.4 : c.r * 0.3 + c.g * 0.59 + c.b * 0.11) * 8);
+        if (!shades.has(shade)) shades.set(shade, new MeshStandardMaterial({ color: DARK_SHADE.clone().lerp(LIGHT_SHADE, shade / 8), roughness: 0.95, metalness: 0, side: DoubleSide }));
+        o.material = shades.get(shade);
+    });
+}
+
+function blacken(model) {
+    const black = new MeshBasicMaterial({ color: 0x000000, side: DoubleSide });
+    const glass = new MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.15, depthWrite: false, side: DoubleSide });
+    model.traverse((o) => {
+        if (o.isLine || o.isLineSegments || o.isPoints) o.visible = false;
+        if (!o.isMesh) return;
+        o.material = isGlass(o) ? glass : black;
+    });
+}
+
+class PlaceholderNode extends NodeBase {
+    gatherMatrix = null;
+    #carrier = new Group();
+    #inverse = new Matrix4();
+
+    constructor(def, ctx) {
+        super(def, ctx);
+        const sizeM = this.props.sizeM ?? 20;
+        const { texture, aspect } = placeholderTexture(this.props.text ?? 'Placeholder');
+        const material = new MeshBasicMaterial({ map: texture, side: DoubleSide });
+        const ground = new Mesh(new PlaneGeometry(sizeM, sizeM / aspect), material);
+        ground.rotation.x = -Math.PI / 2;
+        const card = new Mesh(new PlaneGeometry(sizeM * 0.6, (sizeM * 0.6) / aspect), material);
+        card.position.set(0, (sizeM * 0.3) / aspect, -sizeM / (2 * aspect));
+        this.#carrier.add(ground, card);
+        if (this.props.boxM) {
+            const [w, h, d] = this.props.boxM;
+            const box = new LineSegments(new EdgesGeometry(new BoxGeometry(w, h, d)), new LineBasicMaterial({ color: 0xd0312d }));
+            box.position.y = h / 2;
+            this.#carrier.add(box);
+        }
+        this.#carrier.matrixAutoUpdate = false;
+        this.object.add(this.#carrier);
+    }
+
+    render() {
+        this.#carrier.visible = !!this.props.under || !(this.ctx.dioramaShare > 0);
+        if (this.gatherMatrix) this.#carrier.matrix.copy(this.#inverse.copy(this.object.matrixWorld).invert()).multiply(this.gatherMatrix).multiply(this.object.matrixWorld);
+        else this.#carrier.matrix.identity();
+        this.#carrier.matrixWorldNeedsUpdate = true;
+    }
+}
+
+const TYPES = {
+    GaussianSplat: SplatNode,
+    Tileset: TilesetNode,
+    Hotspot: HotspotNode,
+    Annotation: AnnotationNode,
+    ShaderEffect: EffectNode,
+    Particles: ParticlesNode,
+    Flight: FlightNode,
+    Dataset: DatasetNode,
+    Video3D: VideoNode,
+    Trigger: TriggerNode,
+    Audio: AudioNode,
+    Turntable: TurntableNode,
+    Placeholder: PlaceholderNode,
+    VideoPlane: VideoPlaneNode,
+    Model: ModelNode,
+};
 
 export function createNode(def, ctx) {
     const node = new (TYPES[def.type] ?? PlainNode)(def, ctx);
