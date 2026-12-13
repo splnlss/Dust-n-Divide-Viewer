@@ -1,7 +1,7 @@
 import { Euler, Group, Matrix4, Quaternion, Sphere, Vector3 } from 'three/webgpu';
 import { ModeSwitch } from '../modes.js';
 import { createNode } from './nodes.js';
-import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove } from '../transitions/moves.js';
+import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove, readCurveV1 } from '../transitions/moves.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 import { windSpeed } from './gusts.js';
 import { labelSprite } from './labels.js';
@@ -43,6 +43,7 @@ export class World extends Group {
     #sequence;
     #current = -1;
     #point = null;
+    #transitionStarts = new Map();
     #onNavigate;
     #nodes = new Map();
     #onCamera = [];
@@ -106,6 +107,13 @@ export class World extends Group {
         onProgress(1);
     }
 
+    async verifyDraftAssets() {
+        const nodes = [...this.#nodes.values()];
+        await Promise.all(nodes.map(node => node.loading));
+        const failed = nodes.find(node => node.loadError);
+        if (failed) throw new Error('Could not load ' + failed.def.id + ': ' + failed.loadError.message);
+    }
+
     async #warmTilesets() {
         const nodes = [...this.#nodes.values()].filter((node) => node.tileset && this.#shown(node));
         if (!nodes.length) return;
@@ -121,10 +129,10 @@ export class World extends Group {
         nodes.forEach((node, i) => (node.tileset.opacity = opacity[i]));
     }
 
-    start() {
+    start(point = this.#sequence[0]) {
         this.#placeAttention();
         this.#emit('scene', 'start');
-        if (this.#sequence.length) this.#goToStoryPoint(this.#sequence[0]);
+        if (point) this.#goToStoryPoint(point);
     }
 
     next() {
@@ -139,8 +147,32 @@ export class World extends Group {
         return true;
     }
 
-    goToStoryPoint(id) {
-        this.#goToStoryPoint(id);
+    goToStoryPoint(id, { replayTransition = false } = {}) {
+        this.#goToStoryPoint(id, replayTransition);
+    }
+
+    // Resolve live objects by document identity, independently of mesh names.
+    actorObject(id) {
+        return this.#nodes.get(id)?.object;
+    }
+
+    prepareFlightEdit(id, props) {
+        const node = this.#nodes.get(id);
+        if (node?.def.type !== 'Flight') throw new Error('Unknown active Flight.');
+        const target = props.target ?? 'camera';
+        if (target !== 'camera' && !this.#nodes.has(target)) throw new Error('Unknown Flight target.');
+        const path = props.keys ? new FlightPath(props) : null;
+        return () => {
+            node.props = node.def.props = props;
+            node.target = target;
+            node.path = path;
+        };
+    }
+
+    async prepareMediaSource(id, source, signal) {
+        const node = this.#nodes.get(id);
+        if (!node?.prepareSource) throw new Error('Select an audio or video clip.');
+        await node.prepareSource(source, signal);
     }
 
     get steps() {
@@ -168,9 +200,10 @@ export class World extends Group {
         return this.#nodes.get(this.#point)?.props.narration ?? null;
     }
 
-    spawn() {
+    spawn(id) {
         const entries = [...this.#nodes.values()].filter((node) => node.def.type === 'EntryPoint');
-        const entry = entries.find((node) => node.props.default) ?? entries[0];
+        const entry = id === undefined ? (entries.find((node) => node.props.default) ?? entries[0]) : entries.find(node => node.def.id === id);
+        if (id !== undefined && !entry) throw new Error('Unknown arrival entry ' + id);
         if (!entry) return null;
         this.updateMatrixWorld(true);
         const euler = new Euler().setFromQuaternion(entry.object.getWorldQuaternion(new Quaternion()), 'YXZ');
@@ -484,6 +517,8 @@ export class World extends Group {
 
     #build(defs, parent) {
         for (const def of defs) {
+            if (def.type === 'Flight') readCurveV1(def.props?.flightCurve);
+            if (def.type === 'StoryPoint') readCurveV1(def.props?.transitionCurve);
             const node = createNode(def, this.#ctx);
             if (this.#nodes.has(def.id)) this.#warnOnce(`Two nodes are called "${def.id}"`);
             this.#nodes.set(def.id, node);
@@ -506,7 +541,8 @@ export class World extends Group {
     }
 
     #ensureLoaded(node) {
-        node.loading ??= node.load().catch((err) => {
+        node.loading ??= node.load().then(() => { node.loadError = null; }).catch((err) => {
+            node.loadError = err;
             console.warn(`Could not load ${node.def.id}, retrying:`, err);
             setTimeout(() => (node.loading = null), LOAD_RETRY_MS);
         });
@@ -533,7 +569,7 @@ export class World extends Group {
     #run(action) {
         const args = action.args ?? {};
         if (action.node === 'scene') {
-            if (action.do === 'goToScene') this.#onNavigate(args.scene, args.entry);
+            if (action.do === 'goToScene') this.#onNavigate(args.scene, args.entry, args.point);
             else if (action.do === 'goToStoryPoint') this.#goToStoryPoint(args.point);
             else if (action.do === 'next') this.next();
             else if (action.do === 'back') this.back();
@@ -589,7 +625,7 @@ export class World extends Group {
         this.#ensureLoaded(node);
     }
 
-    #goToStoryPoint(id) {
+    #goToStoryPoint(id, replayTransition = false) {
         const point = this.#nodes.get(id);
         if (point?.def.type !== 'StoryPoint') return this.#warnOnce(`No story point "${id}"`);
         this.#timers = [];
@@ -616,19 +652,22 @@ export class World extends Group {
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
         this.#point = id;
-        this.#moveCamera(point);
+        this.#moveCamera(point, replayTransition);
         this.#emit(id, 'enter');
     }
 
-    #moveCamera(point) {
+    #moveCamera(point, replayTransition) {
         const transition = point.props.transition ?? 'fly';
+        const progress = readCurveV1(point.def.props?.transitionCurve);
         if (transition === 'none') return;
         this.updateMatrixWorld(true);
         const camera = this.#ctx.camera;
         camera.updateMatrixWorld(true);
-        const start = { position: camera.getWorldPosition(new Vector3()), quaternion: camera.getWorldQuaternion(new Quaternion()) };
+        const replayStart = replayTransition ? this.#transitionStarts.get(point.def.id) : undefined;
+        const start = replayStart ?? { position: camera.getWorldPosition(new Vector3()), quaternion: camera.getWorldQuaternion(new Quaternion()) };
+        this.#transitionStarts.set(point.def.id, start);
         const end = { position: point.object.getWorldPosition(new Vector3()), quaternion: point.object.getWorldQuaternion(new Quaternion()) };
-        if (transition === 'fade') return this.#fly(point, new FadeCut({ end, durationS: point.props.durationS ?? 1.2 }), null);
+        if (transition === 'fade') return this.#fly(point, new FadeCut({ end, durationS: point.props.durationS ?? 1.2, progress, start: replayStart }), null);
         if (transition !== 'fly')
             return this.#fly(
                 point,
@@ -642,7 +681,7 @@ export class World extends Group {
             );
         const forward = new Vector3(0, 0, -1).applyQuaternion(end.quaternion);
         const focus = end.position.clone().addScaledVector(forward, Math.max(start.position.distanceTo(end.position), 1));
-        this.#fly(point, new CameraMove({ start, end, focus, durationS: point.props.durationS }), null);
+        this.#fly(point, new CameraMove({ start, end, focus, durationS: point.props.durationS, progress }), null);
     }
 
     #screenFade() {
@@ -877,7 +916,7 @@ export class World extends Group {
             site,
         );
         const flight = this.#flights.at(-1);
-        flight.open = { splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
+        flight.open = { progress: readCurveV1(node.props.flightCurve), splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
         this.#dioramaFrames.set(splatNode, { site, radiusM, wheel: wheelNode, proxy: proxyNode });
         this.#stepFlight(flight, 0);
     }
@@ -957,7 +996,8 @@ export class World extends Group {
         if (flight.open) {
             const { splats, site, from, radiusM } = flight.open;
             const { to, scale } = this.#slotWorld(site);
-            const progress = 1 - Math.min(1, flight.elapsedS / flight.path.durationS);
+            const elapsed = Math.min(1, flight.elapsedS / flight.path.durationS);
+            const progress = 1 - (flight.open.progress ? flight.open.progress(elapsed) : elapsed);
             splats.gather = progress > 0 ? { progress, from, to, radiusM, scale, spread: this.#modes.options.spread } : null;
         }
         if (flight.world) {

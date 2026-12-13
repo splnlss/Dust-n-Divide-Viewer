@@ -565,8 +565,46 @@ class AudioNode extends NodeBase {
     #wasPlaying = false;
     #fromStart = true;
 
+    async prepareSource(source, signal) {
+        signal.throwIfAborted();
+        let url;
+        try { url = new URL(this.ctx.assetUrl(source)); }
+        catch { throw new Error('Invalid media URL for ' + this.def.id + ': ' + source); }
+        if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Unsupported media URL: ' + source);
+        const probe = document.createElement(this.def.type === 'VideoPlane' ? 'video' : 'audio');
+        probe.crossOrigin = 'anonymous';
+        probe.preload = 'auto';
+        const listeners = new AbortController();
+        let timeout;
+        try {
+            await new Promise((resolve, reject) => {
+                const fail = (reason) => reject(new Error('Cannot play ' + this.def.id + ' (' + source + '): ' + reason));
+                probe.addEventListener('canplay', () => {
+                    const issue = this.#mediaIssue(probe, true);
+                    if (issue) fail(issue);
+                    else resolve();
+                }, { signal: listeners.signal });
+                probe.addEventListener('error', () => fail('media load failed'), { signal: listeners.signal });
+                signal.addEventListener('abort', () => reject(signal.reason), { signal: listeners.signal });
+                timeout = setTimeout(() => fail('media load timed out'), 12000);
+                probe.src = url.href;
+                probe.load();
+            });
+        } finally {
+            clearTimeout(timeout);
+            listeners.abort();
+            probe.removeAttribute('src');
+            probe.load();
+        }
+    }
+
     play() {
         if (!this.element) this.#create();
+        else if (this.element.src !== this.ctx.assetUrl(this.props.src)) {
+            this.stop();
+            this.element.src = this.ctx.assetUrl(this.props.src);
+            this.element.load();
+        }
         if (this.element.ended || this.#pastEnd()) return;
         if (this.#fromStart && this.props.startS) this.element.currentTime = this.props.startS;
         this.#fromStart = false;
@@ -589,6 +627,13 @@ class AudioNode extends NodeBase {
         if (!this.element) return;
         this.element.pause();
         this.element.currentTime = 0;
+    }
+
+    #mediaIssue(element, requireFullCut = false) {
+        const { startS = 0, endS } = this.props;
+        if (Number.isFinite(element.duration) && (element.duration <= startS || (requireFullCut && endS != null && element.duration < endS))) return 'the clip is shorter than its authored bounds';
+        if (this.def.type === 'VideoPlane' && !(element.videoWidth > 0 && element.videoHeight > 0)) return 'the clip has no video track';
+        return null;
     }
 
     #pastEnd() {
@@ -618,6 +663,16 @@ class AudioNode extends NodeBase {
         this.sound.setMediaElementSource(this.element);
         this.sound.setVolume(p.volume ?? 1);
         this.object.add(this.sound);
+        this.element.addEventListener('loadedmetadata', () => {
+            const issue = this.#mediaIssue(this.element);
+            if (issue) {
+                this.element.pause();
+                this.ctx.warnOnce('Cannot play ' + this.def.id + ' (' + this.props.src + '): ' + issue);
+            } else if (Number.isFinite(this.element.duration) && p.endS > this.element.duration) {
+                this.ctx.warnOnce('Playing ' + this.def.id + ' (' + this.props.src + ') to source end at ' + this.element.duration + ' s; authored end is ' + p.endS + ' s.');
+            }
+        });
+        this.element.addEventListener('error', () => this.ctx.warnOnce('Could not load ' + this.def.id + ' (' + this.props.src + ')'));
         this.element.addEventListener('ended', () => this.ctx.emit(this.def.id, 'ended'));
         if (p.endS != null)
             this.element.addEventListener('timeupdate', () => {
@@ -645,7 +700,9 @@ class VideoPlaneNode extends AudioNode {
 
     createElement(src) {
         const video = Object.assign(document.createElement('video'), { crossOrigin: 'anonymous', preload: 'auto', playsInline: true, loop: this.props.loop ?? false, muted: this.props.muted ?? false, src });
-        if (!this.props.heightM) video.addEventListener('loadedmetadata', () => this.screen.scale.setY((this.screen.scale.x * video.videoHeight) / video.videoWidth));
+        if (!this.props.heightM) video.addEventListener('loadedmetadata', () => {
+            if (video.videoWidth > 0 && video.videoHeight > 0) this.screen.scale.setY((this.screen.scale.x * video.videoHeight) / video.videoWidth);
+        });
         this.frames = new VideoFrames(video);
         this.screen.material.map = this.frames.texture;
         this.screen.material.color.set(0xffffff);
