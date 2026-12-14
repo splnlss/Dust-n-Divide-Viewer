@@ -40,6 +40,7 @@ const windAt = ({ direction = [1, 0, 0], minMps = 0, maxMps = minMps, gustsHz = 
 export class World extends Group {
     cameraPose = null;
     #ctx;
+    #viewCamera;
     #rules;
     #sequence;
     #current = -1;
@@ -164,10 +165,11 @@ export class World extends Group {
 
     // A host can validate a draft with an isolated camera, then present it through
     // its existing camera. Move only objects the world owns.
-    setCamera(camera) {
+    setCamera(camera, viewCamera = camera) {
         this.#ctx.camera = camera;
-        for (const object of this.#onCamera) camera.add(object);
-        if (this.#screen) camera.add(this.#screen);
+        this.#viewCamera = viewCamera;
+        for (const object of this.#onCamera) viewCamera.add(object);
+        if (this.#screen) viewCamera.add(this.#screen);
     }
 
     // Resolve live objects by document identity, independently of mesh names.
@@ -298,6 +300,42 @@ export class World extends Group {
             if (node.mediaPlaying && (!scope || this.#mediaScopes?.get(id) === scope)) return true;
         }
         return false;
+    }
+
+    // A recorded visit has an exact duration. For a link with no recorded
+    // clock, finish finite scheduled actions before moving on. Media and loops
+    // may last indefinitely and do not determine when the visitor can leave.
+    advancePassage(elapsedS) {
+        const camera = this.#ctx.camera;
+        const advance = seconds => {
+            const frames = Math.ceil(seconds * 30);
+            for (let frame = 0; frame < frames; frame++) {
+                this.update(seconds / frames, camera);
+                const pose = this.cameraPose;
+                if (pose?.hasPosition) camera.position.copy(pose.position);
+                if (pose?.hasQuaternion) camera.quaternion.copy(pose.quaternion);
+                if (pose) camera.updateMatrixWorld(true);
+            }
+        };
+        if (elapsedS !== undefined) return advance(elapsedS);
+        const seen = new Set();
+        for (;;) {
+            let seconds = 0;
+            function include(key, duration) {
+                if (duration <= 0 || seen.has(key)) return;
+                seen.add(key);
+                seconds = Math.max(seconds, duration);
+            }
+            for (const timer of this.#timers) include(timer.action, timer.atS - this.#timeS);
+            for (const tween of this.#tweens) include(tween.node, tween.durationS - tween.elapsedS);
+            for (const flight of this.#flights) {
+                if (!flight.path.loop) include(flight.node, flight.path.durationS - flight.elapsedS);
+            }
+            if (!seconds) return;
+            // Cross the boundary even when splitting a duration into frames
+            // rounds the accumulated clock just below its scheduled time.
+            advance(seconds + Number.EPSILON * Math.max(1, this.#timeS + seconds) * 32);
+        }
     }
 
     suspendMedia() {
@@ -780,7 +818,7 @@ export class World extends Group {
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
         this.#point = id;
-        this.#onStoryPoint?.(id);
+        this.#onStoryPoint?.(id, this.#timeS);
         this.#moveCamera(point, replayTransition);
         this.#emit(id, 'enter');
     }
@@ -816,7 +854,7 @@ export class World extends Group {
     #screenFade() {
         if (!this.#screen) {
             this.#screen = new ScreenFade();
-            this.#ctx.camera.add(this.#screen);
+            (this.#viewCamera ?? this.#ctx.camera).add(this.#screen);
         }
         return this.#screen;
     }
