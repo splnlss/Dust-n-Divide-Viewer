@@ -2,6 +2,8 @@ import { Matrix4, Quaternion, Vector3 } from 'three/webgpu';
 
 const EASINGS = { linear: (t) => t, in: (t) => t * t, smooth: (t) => t * t * (3 - 2 * t) };
 
+export const easingNames = Object.freeze(Object.keys(EASINGS));
+
 // Versioned document fields use distinct names from the original transform-path presets.
 export function readCurveV1(curve) {
     if (curve === undefined) return undefined;
