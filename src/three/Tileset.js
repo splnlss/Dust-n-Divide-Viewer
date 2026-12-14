@@ -22,6 +22,7 @@ const GRAVITY_MPS2 = 9.8;
 export class Tileset extends Group {
     #renderer;
     #tiles = null;
+    #releaseTileListeners;
     #camera = null;
     #raycaster = new Raycaster();
     #errorTarget;
@@ -136,22 +137,34 @@ export class Tileset extends Group {
         const tiles = new TilesRenderer(url);
         tiles.registerPlugin(new GLTFExtensionsPlugin({ meshoptDecoder: MeshoptDecoder }));
         tiles.errorTarget = this.#errorTarget;
-        tiles.addEventListener('load-model', ({ scene }) => {
+        const onModel = ({ scene }) => {
             this.#effects.apply(scene);
             this.#lastModelMs = performance.now();
             if (this.dissolve <= 0) this.#capture.invalidate();
-        });
+        };
+        tiles.addEventListener('load-model', onModel);
         tiles.group.rotation.x = -Math.PI / 2;
         this.add(tiles.group);
         this.#tiles = tiles;
-        const loaded = new Promise((resolve, reject) => {
-            tiles.addEventListener('load-root-tileset', () => resolve(this));
-            tiles.addEventListener('load-error', ({ tile, error }) => {
-                if (!tile) reject(error);
-            });
-        });
-        tiles.update();
-        return loaded;
+        const { promise, resolve, reject } = Promise.withResolvers();
+        const onRoot = () => resolve(this);
+        const onError = ({ tile, error }) => {
+            if (!tile) reject(error);
+        };
+        tiles.addEventListener('load-root-tileset', onRoot);
+        tiles.addEventListener('load-error', onError);
+        this.#releaseTileListeners = () => {
+            tiles.removeEventListener('load-model', onModel);
+            tiles.removeEventListener('load-root-tileset', onRoot);
+            tiles.removeEventListener('load-error', onError);
+            reject(new DOMException('Tileset disposed', 'AbortError'));
+        };
+        try {
+            tiles.update();
+        } catch (error) {
+            reject(error);
+        }
+        return promise;
     }
 
     update(camera) {
@@ -352,6 +365,8 @@ export class Tileset extends Group {
 
     #disposeTiles() {
         if (!this.#tiles) return;
+        this.#releaseTileListeners();
+        this.#releaseTileListeners = undefined;
         this.remove(this.#tiles.group);
         this.#tiles.dispose();
         this.#tiles = null;
