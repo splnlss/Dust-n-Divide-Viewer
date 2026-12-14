@@ -26,9 +26,9 @@ test('a point reports its dispatched actor transforms in order, including emitte
         world.emit('box','move');
         assert.deepEqual(world.transformSources('box'), [first,delayed,nested]);
         world.next();
-        assert.deepEqual(world.transformSources('box'), []);
+        assert.deepEqual(world.transformSources('box'), [first,delayed,nested]);
         world.back();
-        assert.deepEqual(world.transformSources('box'), [first,nested]);
+        assert.deepEqual(world.transformSources('box'), [delayed,first,nested]);
     } finally { world.dispose(); }
 });
 
@@ -44,5 +44,27 @@ test('the host sees every entered point before its rules can enter another point
         world.next();
         world.back();
         assert.deepEqual(visits, ['one','two','three','two','three']);
+    } finally { world.dispose(); }
+});
+
+test('an author can distinguish queued, interpolating and looping transforms from a finished placement', () => {
+    const move = {node:'box',do:'transform',delayS:1,args:{durationS:1,position:[2,0,0]}};
+    const loop = {node:'box',do:'transform',args:{loop:true,keys:[{atS:1,position:[1,0,0]}]}};
+    const scene = {nodes:[{id:'one',type:'StoryPoint',props:{transition:'none'}},{id:'box',type:'Group'}],
+        graph:{sequence:['one'],rules:[
+            {when:{node:'one',event:'enter'},then:[move]},
+            {when:{node:'box',event:'loop'},then:[loop]}]}};
+    const camera = new PerspectiveCamera();
+    const world = new World({story:{scenes:[scene]},scene,renderer:{xr:{}},camera,trackTransforms:true});
+    try {
+        world.start();
+        assert.deepEqual(world.transformActivity('box'), {state:'pending',action:move});
+        world.update(0.5, camera);
+        world.update(0.5, camera);
+        assert.deepEqual(world.transformActivity('box'), {state:'moving',action:move});
+        world.update(0.6, camera);
+        assert.equal(world.transformActivity('box'), undefined);
+        world.emit('box','loop');
+        assert.deepEqual(world.transformActivity('box'), {state:'looping',action:loop});
     } finally { world.dispose(); }
 });

@@ -264,6 +264,15 @@ export class World extends Group {
         return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
     }
 
+    // A queued transform has no placement yet. A live flight is between its authored keys.
+    transformActivity(id) {
+        if (!this.#transformSources) return;
+        const moving = this.#flights.find(flight => flight.transform?.node === id);
+        if (moving) return {state:moving.path.loop ? 'looping' : 'moving', action:moving.transform};
+        const queued = this.#timers.find(timer => timer.action.do === 'transform' && timer.action.node === id);
+        if (queued) return {state:'pending',action:queued.action};
+    }
+
     // Delayed actions, nested events and media completions inherit their
     // initiating dispatch. A caller can observe one event in a running World.
     emitTracked(id, event) {
@@ -726,11 +735,11 @@ export class World extends Group {
                 this.#set(node, args);
                 break;
             case 'transform':
-                if (this.#transformSources && this.#point) {
+                if (this.#transformSources) {
                     const previous = this.transformSources(action.node);
                     this.#transformSources.set(action.node, Object.freeze([...previous.filter(source => source !== action), action]));
                 }
-                this.#transform(node, args);
+                this.#transform(node, args, action);
                 break;
             default:
                 this.#warnOnce(`${action.do} is not supported yet`);
@@ -770,7 +779,6 @@ export class World extends Group {
         wind.durationS = point.props.windChangeS ?? WIND_CHANGE_S;
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
-        this.#transformSources?.clear();
         this.#point = id;
         this.#onStoryPoint?.(id);
         this.#moveCamera(point, replayTransition);
@@ -836,17 +844,17 @@ export class World extends Group {
         if (tween.durationS > 0) this.#inScope(tween.scope, this.#emit, tween.node.def.id, 'ended');
     }
 
-    #transform(node, { position, quaternion, scale, durationS = 0, keys: path, easing, loop = false }) {
+    #transform(node, { position, quaternion, scale, durationS = 0, keys: path, easing, loop = false }, action) {
         const o = node.object;
         const now = { atS: 0, position: o.position.toArray(), quaternion: o.quaternion.toArray(), scale: o.scale.toArray() };
         const keys = path?.length ? [now, ...path.filter((key) => key.atS > 0).map((key) => ({ ...now, ...key }))] : [now, { atS: durationS, position: position ?? now.position, quaternion: quaternion ?? now.quaternion, scale: scale ?? now.scale }];
-        this.#fly(node, new FlightPath({ keys, easing, loop }), o);
+        this.#fly(node, new FlightPath({ keys, easing, loop }), o, action);
     }
 
-    #fly(node, path, object = node.target === 'camera' ? null : this.#nodes.get(node.target)?.object) {
+    #fly(node, path, object = node.target === 'camera' ? null : this.#nodes.get(node.target)?.object, transform) {
         if (object === undefined) return this.#warnOnce(`Flight ${node.def.id} has no target "${node.target}"`);
         this.#flights = this.#flights.filter((flight) => flight.node !== node);
-        const flight = { scope:this.#actionScope, node, path, object, elapsedS: 0, pose: null };
+        const flight = { scope:this.#actionScope, node, path, object, transform, elapsedS: 0, pose: null };
         this.#flights.push(flight);
         this.#stepFlight(flight, 0);
     }
