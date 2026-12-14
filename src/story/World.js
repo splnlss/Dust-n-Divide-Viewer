@@ -74,10 +74,10 @@ export class World extends Group {
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, visitor = null, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
-        this.#ctx = { renderer, story, camera, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#emit(id, event), windMps: [0, 0, 0] };
+        this.#ctx = { renderer, story, camera, audioListener, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#emit(id, event), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
@@ -149,6 +149,14 @@ export class World extends Group {
 
     goToStoryPoint(id, { replayTransition = false } = {}) {
         this.#goToStoryPoint(id, replayTransition);
+    }
+
+    // A host can validate a draft with an isolated camera, then present it through
+    // its existing camera. Move only objects the world owns.
+    setCamera(camera) {
+        this.#ctx.camera = camera;
+        for (const object of this.#onCamera) camera.add(object);
+        if (this.#screen) camera.add(this.#screen);
     }
 
     // Resolve live objects by document identity, independently of mesh names.

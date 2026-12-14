@@ -550,7 +550,7 @@ class VideoNode extends NodeBase {
     #ensureSound() {
         if (this.#soundElement) return;
         this.#soundElement = Object.assign(document.createElement('audio'), { crossOrigin: 'anonymous', preload: 'auto', src: this.ctx.assetUrl(this.props.audio) });
-        this.sound = new PositionalAudio(listenerOn(this.ctx.camera));
+        this.sound = new PositionalAudio(this.ctx.audioListener ?? listenerOn(this.ctx.camera));
         this.sound.setRefDistance(AUDIO_REF_DISTANCE_M);
         this.sound.setMediaElementSource(this.#soundElement);
         this.object.add(this.sound);
@@ -662,7 +662,7 @@ class AudioNode extends NodeBase {
     #create() {
         const p = this.props;
         this.element = this.createElement(this.ctx.assetUrl(p.src));
-        const listener = listenerOn(this.ctx.camera);
+        const listener = this.ctx.audioListener ?? listenerOn(this.ctx.camera);
         this.sound = p.placement === 'camera' ? new Audio(listener) : new PositionalAudio(listener);
         if (this.sound.setRefDistance) {
             this.sound.setRefDistance(p.refDistanceM ?? 1);
