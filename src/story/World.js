@@ -49,6 +49,8 @@ export class World extends Group {
     #transitionStarts = new Map();
     #onNavigate;
     #onStoryPoint;
+    #onPassageOpen;
+    #holdPendingOpen = false;
     #nodes = new Map();
     #authoringNodes;
     #onCamera = [];
@@ -82,7 +84,7 @@ export class World extends Group {
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onStoryPoint, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onStoryPoint, onPassageOpen, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
         if (trackTransforms) this.#transformSources = new Map();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
@@ -91,6 +93,7 @@ export class World extends Group {
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
         this.#onStoryPoint = onStoryPoint;
+        this.#onPassageOpen = onPassageOpen;
         this.#modes = new ModeSwitch(options.diorama);
         const nodes = scene.nodes ?? [];
         if (trackTransforms && !this.#rules.length) this.#authoringNodes = structuredClone(nodes);
@@ -260,7 +263,7 @@ export class World extends Group {
         return this.#point;
     }
 
-    // Original scene actions, ordered by their latest dispatch on this visit.
+    // Original scene actions, ordered by their latest dispatch along the route.
     // A host may retain this immutable snapshot until its identity changes.
     transformSources(id) {
         return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
@@ -338,6 +341,42 @@ export class World extends Group {
         }
     }
 
+    // Asset availability is independent of story time. During reconstruction
+    // a warm cache must perform the same proxy/full swaps as the visited route.
+    async replayPassage(elapsedS, openings, signal) {
+        const camera = this.#ctx.camera;
+        const finishOpen = async id => {
+            const pending = this.#pendingOpen;
+            if (!pending || (id !== undefined && pending.node.def.id !== id)) return;
+            const node = pending.splatNode;
+            await this.#ensureLoaded(node);
+            signal?.throwIfAborted();
+            if (node.loadError) throw node.loadError;
+            while (this.#pendingOpen === pending && !node.splats?.ready) {
+                if (node.disposed) return;
+                node.prepare(camera);
+                await new Promise(resolve => setTimeout(resolve, 16));
+                signal?.throwIfAborted();
+            }
+            if (this.#pendingOpen === pending) this.#inScope(pending.scope, this.#stepPendingOpen, camera);
+        };
+        signal?.throwIfAborted();
+        this.#holdPendingOpen = true;
+        let previous = 0;
+        try {
+            if (openings) {
+                for (const {id, at} of openings) {
+                    this.advancePassage(Math.max(0, at - previous));
+                    await finishOpen(id);
+                    previous = at;
+                }
+            } else await finishOpen();
+            this.advancePassage(elapsedS === undefined ? undefined : Math.max(0, elapsedS - previous));
+        } finally {
+            this.#holdPendingOpen = false;
+        }
+    }
+
     suspendMedia() {
         const paused = [];
         for (const node of this.#nodes.values()) {
@@ -377,7 +416,7 @@ export class World extends Group {
         }
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
-        if (this.#pendingOpen) this.#inScope(this.#pendingOpen.scope, this.#stepPendingOpen, camera);
+        if (this.#pendingOpen && !this.#holdPendingOpen) this.#inScope(this.#pendingOpen.scope, this.#stepPendingOpen, camera);
         if (this.#wantDiorama) this.#inScope(this.#wantDiorama.scope, this.#stepWantDiorama);
         this.#stepDiorama(dtS);
         this.#stepWind(dtS);
@@ -1025,6 +1064,7 @@ export class World extends Group {
         }
         this.#endLoading();
         this.#pendingOpen = null;
+        this.#onPassageOpen?.(node.def.id, this.#timeS);
         if (proxyNode) this.#swapToFull(splatNode, proxyNode);
         for (const [other, slot] of this.#slots) {
             if (other === site) continue;
