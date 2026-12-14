@@ -47,6 +47,7 @@ export class World extends Group {
     #transformSources;
     #transitionStarts = new Map();
     #onNavigate;
+    #onStoryPoint;
     #nodes = new Map();
     #onCamera = [];
     #timers = [];
@@ -76,7 +77,7 @@ export class World extends Group {
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onStoryPoint, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
         if (trackTransforms) this.#transformSources = new Map();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
@@ -84,6 +85,7 @@ export class World extends Group {
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
+        this.#onStoryPoint = onStoryPoint;
         this.#modes = new ModeSwitch(options.diorama);
         this.#build(scene.nodes ?? [], this);
         const firstLook = this.#nodes.get(this.#sequence[0])?.props.space;
@@ -674,6 +676,7 @@ export class World extends Group {
         if (index >= 0) this.#current = index;
         this.#transformSources?.clear();
         this.#point = id;
+        this.#onStoryPoint?.(id);
         this.#moveCamera(point, replayTransition);
         this.#emit(id, 'enter');
     }

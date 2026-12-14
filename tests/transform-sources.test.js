@@ -31,3 +31,18 @@ test('a point reports its dispatched actor transforms in order, including emitte
         assert.deepEqual(world.transformSources('box'), [first,nested]);
     } finally { world.dispose(); }
 });
+
+test('the host sees every entered point before its rules can enter another point', () => {
+    const scene = {nodes:['one','two','three'].map(id=>({id,type:'StoryPoint',props:{transition:'none'}})),
+        graph:{sequence:['one','two','three'],rules:[{when:{node:'two',event:'enter'},
+            then:[{node:'scene',do:'goToStoryPoint',args:{point:'three'}}]}]}};
+    const visits = [];
+    const world = new World({story:{scenes:[scene]},scene,renderer:{xr:{}},camera:new PerspectiveCamera(),
+        onStoryPoint:id => visits.push(id)});
+    try {
+        world.start();
+        world.next();
+        world.back();
+        assert.deepEqual(visits, ['one','two','three','two','three']);
+    } finally { world.dispose(); }
+});
