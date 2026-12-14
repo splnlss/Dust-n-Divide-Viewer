@@ -28,6 +28,7 @@ export const landingTime = Fn(([p, origin, toward, radius, height, startS, endS]
 
 export class CrumbleDust extends Sprite {
     #renderer;
+    #storage;
     #fx;
     #capture;
     #sites;
@@ -85,6 +86,10 @@ export class CrumbleDust extends Sprite {
     }
 
     dispose() {
+        this.#init.dispose();
+        for (const assign of this.#assign) assign.dispose();
+        this.#step.dispose();
+        for (const attribute of this.#storage) attribute.dispose();
         this.material.dispose();
         this.#cloud?.material.dispose();
     }
@@ -97,6 +102,7 @@ export class CrumbleDust extends Sprite {
         const vel = instancedArray(count, 'vec4');
         const targets = instancedArray(count, 'vec4');
         const targetPaint = instancedArray(count, 'vec4');
+        this.#storage = [rest.value, paint.value, pos.value, vel.value, targets.value, targetPaint.value];
         const capture = this.#capture;
         const colorTexture = capture.colorTexture;
         const grainSeed = (k) => hash(float(instanceIndex).mul(13).add(k));

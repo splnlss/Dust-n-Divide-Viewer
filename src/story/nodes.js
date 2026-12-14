@@ -388,6 +388,14 @@ class ParticlesNode extends NodeBase {
         }
     }
 
+    dispose() {
+        if (this.box) {
+            this.box.removeFromParent();
+            this.box.dispose();
+        }
+        super.dispose();
+    }
+
     play() {
         this.playing = true;
         this.box?.restart();
