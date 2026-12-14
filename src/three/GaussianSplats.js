@@ -214,6 +214,7 @@ export class GaussianSplats extends Mesh {
     splatRenderer = null;
     pick = null;
     #three;
+    #storageBindings = [];
     #options;
     #ply = null;
     #invModel = mat4();
@@ -321,6 +322,7 @@ export class GaussianSplats extends Mesh {
         geometry.setIndex(borrowedAttribute(three, new BufferAttribute(new Uint32Array(6), 1), renderer.indexBuffer));
         geometry.setAttribute('position', new BufferAttribute(new Float32Array(3), 3));
         const indirect = borrowedAttribute(three, new IndirectStorageBufferAttribute(new Uint32Array(8), 1), renderer.drawArgs);
+        this.#storageBindings = [order.value, splatA.value, splatB.value, indirect];
         geometry.setIndirect(
             indirect,
             Array.from({ length: renderer.drawBatches }, (_, k) => 32 + 20 * k),
@@ -552,6 +554,10 @@ export class GaussianSplats extends Mesh {
         this.#ply = null;
         this.geometry.dispose();
         this.material.dispose();
+        // The splat renderer owns the GPU buffers. Three separately tracks the
+        // storage attributes wrapping them and releases its bindings on dispose.
+        for (const attribute of this.#storageBindings) attribute.dispose();
+        this.#storageBindings = [];
         this.splatRenderer?.destroy();
         this.splatRenderer = null;
         this.scene = null;
