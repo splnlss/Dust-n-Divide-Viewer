@@ -1,4 +1,4 @@
-import { Euler, Group, Matrix4, Quaternion, Sphere, Vector3 } from 'three/webgpu';
+import { Euler, Group, Matrix4, Object3D, Quaternion, Sphere, Vector3 } from 'three/webgpu';
 import { ModeSwitch } from '../modes.js';
 import { createNode } from './nodes.js';
 import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove, readCurveV1 } from '../transitions/moves.js';
@@ -106,6 +106,15 @@ export class World extends Group {
         }
     }
 
+    #matchingAsset(previous, id, node) {
+        const source = previous?.#nodes.get(id);
+        if (!source || !source.hasLoanableAsset || source.def.type !== node.def.type ||
+            JSON.stringify(source.props) !== JSON.stringify(node.props)) return;
+        if (['src', 'audio'].some(field => node.props[field] &&
+            this.#ctx.assetUrl(node.props[field]) !== previous.#ctx.assetUrl(node.props[field]))) return;
+        return source;
+    }
+
     // Both Worlds use the same renderer. The lender must be parked until
     // release; it retains ownership of every streamed or decoded asset.
     borrowLoadedAssets(previous) {
@@ -115,16 +124,16 @@ export class World extends Group {
         const release = () => {
             if (this.#assetLease !== release) return;
             this.#assetLease = previous.#assetLease = undefined;
+            // Three caches render objects per camera and scene. Drop those
+            // bindings before returning shared geometry and materials.
+            this.traverse(object => Object3D.prototype.dispose.call(object));
             for (const giveBack of returns.reverse()) giveBack();
         };
         this.#assetLease = previous.#assetLease = release;
         try {
             for (const [id, node] of this.#nodes) {
-                const source = previous.#nodes.get(id);
-                if (!source || !(node.borrowAsset || source.lendMediaTo) || source.def.type !== node.def.type ||
-                    JSON.stringify(source.props) !== JSON.stringify(node.props)) continue;
-                if (['src', 'audio'].some(field => node.props[field] &&
-                    this.#ctx.assetUrl(node.props[field]) !== previous.#ctx.assetUrl(node.props[field]))) continue;
+                const source = this.#matchingAsset(previous, id, node);
+                if (!source || node.loading) continue;
                 if (source.lendMediaTo) {
                     const giveBack = source.lendMediaTo(node);
                     if (!giveBack) continue;
@@ -142,11 +151,11 @@ export class World extends Group {
         return release;
     }
 
-    async load({ onProgress = () => {}, waitForTiles = true } = {}) {
+    async load({ onProgress = () => {}, waitForTiles = true, borrowFrom } = {}) {
         this.updateMatrixWorld(true);
         const loads = [];
         for (const node of this.#nodes.values()) {
-            if (node.load && (this.#shown(node) || node.props.preload)) loads.push(this.#ensureLoaded(node));
+            if (node.load && (this.#shown(node) || node.props.preload) && !this.#matchingAsset(borrowFrom, node.def.id, node)) loads.push(this.#ensureLoaded(node));
         }
         const steps = loads.length + 2;
         let done = 0;

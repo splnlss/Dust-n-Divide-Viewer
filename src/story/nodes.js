@@ -139,6 +139,8 @@ class SplatNode extends NodeBase {
         return this.props.maxBudget ?? Math.max(this.ctx.options.budget, this.ctx.options.xrBudget, this.props.budget ?? 0);
     }
 
+    get hasLoanableAsset() { return !!this.splats; }
+
     borrowAsset(source) {
         if (!source.splats) return;
         const splats = source.splats;
@@ -214,6 +216,8 @@ class SplatNode extends NodeBase {
 
 class TilesetNode extends NodeBase {
     tileset = null;
+
+    get hasLoanableAsset() { return !!this.tileset; }
 
     borrowAsset(source) {
         if (!source.tileset) return;
@@ -361,6 +365,8 @@ class EffectNode extends NodeBase {
             this.parent = 'camera';
         }
     }
+
+    get hasLoanableAsset() { return this.texture !== undefined; }
 
     borrowAsset(source) {
         if (source.texture === undefined) return;
@@ -554,6 +560,8 @@ class FlightNode extends NodeBase {
 class DatasetNode extends NodeBase {
     lines = null;
 
+    get hasLoanableAsset() { return !!this.lines; }
+
     borrowAsset(source) {
         if (!source.lines) return;
         const progress = source.lines.progress;
@@ -594,6 +602,8 @@ class VideoNode extends NodeBase {
         this.screen = this.props.src ? new Group() : this.#placeholder();
         this.object.add(this.screen);
     }
+
+    get hasLoanableAsset() { return !!this.relief; }
 
     lendMediaTo(next) {
         if (!this.relief) return;
@@ -697,6 +707,8 @@ class AudioNode extends NodeBase {
     sound = null;
     #wasPlaying = false;
     #fromStart = true;
+
+    get hasLoanableAsset() { return !!this.element; }
 
     lendMediaTo(next) {
         if (!this.element) return;
@@ -999,6 +1011,8 @@ class PlainNode extends NodeBase {
 
 class ModelNode extends NodeBase {
     model = null;
+
+    get hasLoanableAsset() { return !!this.model; }
 
     borrowAsset(source) {
         if (!source.model) return;

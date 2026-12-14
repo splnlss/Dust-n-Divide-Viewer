@@ -15,6 +15,8 @@ for(const dispose of ['release','preview','owner'])test('preview leases loaded m
     const geometry=new PlaneGeometry();
     const payload=new Group().add(new Mesh(geometry,new MeshBasicMaterial()));
     const released=t.mock.method(geometry,'dispose');
+    let previewRenderObjectsFreed=0;
+    payload.children[0].addEventListener('dispose',()=>{previewRenderObjectsFreed++});
     const load=t.mock.method(GLTFLoader.prototype,'loadAsync',async()=>({scene:payload}));
     const owner=world(),preview=world();
     await owner.load();
@@ -33,6 +35,7 @@ for(const dispose of ['release','preview','owner'])test('preview leases loaded m
         assert.equal(released.mock.callCount(),0);
         owner.dispose();
     }
+    assert.equal(previewRenderObjectsFreed,1);
     release();
     if(dispose!=='preview')preview.dispose();
 });
