@@ -31,6 +31,7 @@ export function defaultAssetUrl(story, path) {
 const FRAME_PITCH_RAD = 25 / RAD_TO_DEG;
 const WARM_LIMIT_MS = 8000;
 const LOAD_RETRY_MS = 3000;
+const NO_TRANSFORMS = Object.freeze([]);
 const WIND_CHANGE_S = 3;
 const GUSTS_HZ = 0.15;
 
@@ -43,6 +44,7 @@ export class World extends Group {
     #sequence;
     #current = -1;
     #point = null;
+    #transformSources;
     #transitionStarts = new Map();
     #onNavigate;
     #nodes = new Map();
@@ -74,8 +76,9 @@ export class World extends Group {
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
+        if (trackTransforms) this.#transformSources = new Map();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
         this.#ctx = { renderer, story, camera, audioListener, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#emit(id, event), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
@@ -198,6 +201,12 @@ export class World extends Group {
 
     get storyPoint() {
         return this.#point;
+    }
+
+    // Original scene actions, ordered by their latest dispatch on this visit.
+    // A host may retain this immutable snapshot until its identity changes.
+    transformSources(id) {
+        return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
     }
 
     get storyPointTitle() {
@@ -619,6 +628,10 @@ export class World extends Group {
                 this.#set(node, args);
                 break;
             case 'transform':
+                if (this.#transformSources && this.#point) {
+                    const previous = this.transformSources(action.node);
+                    this.#transformSources.set(action.node, Object.freeze([...previous.filter(source => source !== action), action]));
+                }
                 this.#transform(node, args);
                 break;
             default:
@@ -659,6 +672,7 @@ export class World extends Group {
         wind.durationS = point.props.windChangeS ?? WIND_CHANGE_S;
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
+        this.#transformSources?.clear();
         this.#point = id;
         this.#moveCamera(point, replayTransition);
         this.#emit(id, 'enter');
