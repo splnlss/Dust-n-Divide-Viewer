@@ -211,6 +211,24 @@ export class World extends Group {
         return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
     }
 
+    hasPendingActions() {
+        if (this.#timers.length || this.#tweens.length || this.#flights.length || this.#pendingOpen || this.#wantDiorama) return true;
+        if (this.#modes.progress > 0 && this.#modes.progress < 1) return true;
+        for (const node of this.#nodes.values()) if (node.mediaPlaying) return true;
+        return false;
+    }
+
+    suspendMedia() {
+        const paused = [];
+        for (const node of this.#nodes.values()) {
+            if (!node.mediaPlaying) continue;
+            if (node.pause) node.pause();
+            else node.stop();
+            paused.push(node);
+        }
+        return () => { for (const node of paused) if (!node.disposed) node.resume(); };
+    }
+
     get storyPointTitle() {
         return this.#nodes.get(this.#point)?.props.title ?? null;
     }

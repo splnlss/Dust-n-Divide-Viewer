@@ -510,6 +510,10 @@ class VideoNode extends NodeBase {
         if (this.#playing) this.play();
     }
 
+    get mediaPlaying() {
+        return this.#playing && (!this.relief || !this.relief.video.paused);
+    }
+
     play() {
         this.#playing = true;
         if (!this.relief) return;
@@ -604,6 +608,10 @@ class AudioNode extends NodeBase {
             probe.removeAttribute('src');
             probe.load();
         }
+    }
+
+    get mediaPlaying() {
+        return !!this.element && !this.element.paused;
     }
 
     play() {
