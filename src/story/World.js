@@ -52,6 +52,7 @@ export class World extends Group {
     #onPassageOpen;
     #holdPendingOpen = false;
     #nodes = new Map();
+    #assetLease;
     #authoringNodes;
     #onCamera = [];
     #actionScope;
@@ -103,6 +104,42 @@ export class World extends Group {
             this.#space = this.#spaceTarget = 1;
             this.#spaceLook = firstLook;
         }
+    }
+
+    // Both Worlds use the same renderer. The lender must be parked until
+    // release; it retains ownership of every streamed or decoded asset.
+    borrowLoadedAssets(previous) {
+        if (this.#assetLease || previous.#assetLease || this === previous) throw new Error('The World already has an asset lease.');
+        if (previous.#ctx.renderer !== this.#ctx.renderer) throw new Error('Worlds must share a renderer to borrow loaded assets.');
+        const returns = [];
+        const release = () => {
+            if (this.#assetLease !== release) return;
+            this.#assetLease = previous.#assetLease = undefined;
+            for (const giveBack of returns.reverse()) giveBack();
+        };
+        this.#assetLease = previous.#assetLease = release;
+        try {
+            for (const [id, node] of this.#nodes) {
+                const source = previous.#nodes.get(id);
+                if (!source || !(node.borrowAsset || source.lendMediaTo) || source.def.type !== node.def.type ||
+                    JSON.stringify(source.props) !== JSON.stringify(node.props)) continue;
+                if (['src', 'audio'].some(field => node.props[field] &&
+                    this.#ctx.assetUrl(node.props[field]) !== previous.#ctx.assetUrl(node.props[field]))) continue;
+                if (source.lendMediaTo) {
+                    const giveBack = source.lendMediaTo(node);
+                    if (!giveBack) continue;
+                    this.#nodes.set(id, source);
+                    returns.push(() => { this.#nodes.set(id, node); giveBack(); });
+                } else {
+                    const giveBack = node.borrowAsset(source);
+                    if (giveBack) returns.push(giveBack);
+                }
+            }
+        } catch (error) {
+            release();
+            throw error;
+        }
+        return release;
     }
 
     async load({ onProgress = () => {}, waitForTiles = true } = {}) {
@@ -704,6 +741,7 @@ export class World extends Group {
     }
 
     dispose() {
+        this.#assetLease?.();
         this.#hovered = null;
         this.cameraPose = null;
         for (const node of this.#nodes.values()) node.dispose();

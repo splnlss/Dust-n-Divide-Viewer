@@ -23,6 +23,7 @@ export class Tileset extends Group {
     #renderer;
     #tiles = null;
     #releaseTileListeners;
+    #streamUser;
     #camera = null;
     #raycaster = new Raycaster();
     #errorTarget;
@@ -130,6 +131,36 @@ export class Tileset extends Group {
         return this.#tiles;
     }
 
+    // Share the stream, its decoded models and page cache. Material graphs
+    // switch to this instance's uniforms and capture. Crumble simulation and
+    // render targets remain private, including those of the parked owner.
+    borrowStream(source) {
+        const tiles = source.#tiles;
+        if (!tiles || this.#tiles || source.#streamUser) throw new Error('Tileset stream is unavailable.');
+        const visible = tiles.group.visible;
+        function bind(effects) {
+            tiles.forEachLoadedModel(scene => scene.traverse(object => {
+                if (object.isMesh && object.material?.isNodeMaterial) effects.bindMaterial(object.material);
+            }));
+        }
+        if (source.#camera) tiles.deleteCamera(source.#camera);
+        source.#streamUser = this;
+        this.#tiles = tiles;
+        this.add(tiles.group);
+        tiles.errorTarget = this.errorTarget;
+        bind(this.#effects);
+        return () => {
+            if (this.#camera) tiles.deleteCamera(this.#camera);
+            this.#camera = this.#tiles = null;
+            source.#streamUser = undefined;
+            source.add(tiles.group);
+            if (source.#camera) tiles.setCamera(source.#camera);
+            tiles.errorTarget = source.errorTarget;
+            tiles.group.visible = visible;
+            bind(source.#effects);
+        };
+    }
+
     load(url) {
         this.#disposeTiles();
         this.#capture.invalidate();
@@ -138,9 +169,11 @@ export class Tileset extends Group {
         tiles.registerPlugin(new GLTFExtensionsPlugin({ meshoptDecoder: MeshoptDecoder }));
         tiles.errorTarget = this.#errorTarget;
         const onModel = ({ scene }) => {
-            this.#effects.apply(scene);
-            this.#lastModelMs = performance.now();
-            if (this.dissolve <= 0) this.#capture.invalidate();
+            const user = this.#streamUser ?? this;
+            user.#effects.apply(scene);
+            user.#lastModelMs = this.#lastModelMs = performance.now();
+            if (user.dissolve <= 0) user.#capture.invalidate();
+            if (user !== this && this.dissolve <= 0) this.#capture.invalidate();
         };
         tiles.addEventListener('load-model', onModel);
         tiles.group.rotation.x = -Math.PI / 2;

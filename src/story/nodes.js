@@ -60,6 +60,50 @@ const POOL_PER_BUDGET = 2;
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
 const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
 
+// Move only a loaded payload between actor roots. The actor transforms,
+// authored children, rules and callbacks continue to belong to their World.
+function borrowObject(node, source, field, restore = () => {}) {
+    const object = source[field];
+    if (!object) return;
+    const parent = object.parent;
+    node.object.add(object);
+    node[field] = object;
+    node.loading = Promise.resolve();
+    return () => {
+        restore();
+        parent.add(object);
+        node[field] = null;
+        node.loading = null;
+    };
+}
+
+// DOM media listeners and MediaElementAudioSourceNode belong to the actor
+// that created the element. Move them together so events reach the live World.
+function lendMediaActor(source, next, elements, captureFlags) {
+    const root = source.object, ctx = source.ctx;
+    const positions = elements.filter(Boolean).map(element => [element,element.currentTime]);
+    const restoreFlags = captureFlags();
+    for (const [element,time] of positions) {
+        element.pause();
+        if (time) element.currentTime = 0;
+    }
+    next.screen?.removeFromParent();
+    source.object = next.object;
+    source.ctx = next.ctx;
+    for (const part of [source.screen, source.sound]) if (part) next.object.add(part);
+    return () => {
+        for (const [element,time] of positions) {
+            element.pause();
+            if (element.currentTime !== time) element.currentTime = time;
+        }
+        source.object = root;
+        source.ctx = ctx;
+        for (const part of [source.screen, source.sound]) if (part) root.add(part);
+        if (next.screen) next.object.add(next.screen);
+        restoreFlags();
+    };
+}
+
 class NodeBase {
     disposed = false;
 
@@ -95,6 +139,21 @@ class SplatNode extends NodeBase {
         return this.props.maxBudget ?? Math.max(this.ctx.options.budget, this.ctx.options.xrBudget, this.props.budget ?? 0);
     }
 
+    borrowAsset(source) {
+        if (!source.splats) return;
+        const splats = source.splats;
+        const state = {};
+        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','focus','fog','gather','budget','finestLod']) {
+            state[key] = splats[key];
+        }
+        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather']) splats[field] = null;
+        splats.glow = 1;
+        const release = borrowObject(this, source, 'splats', () => Object.assign(splats, state));
+        this.borrowed = true;
+        this.apply();
+        return () => { this.borrowed = false; release(); };
+    }
+
     async load() {
         const loadId = ++this.#loadId;
         const splats = new GaussianSplats(this.ctx.renderer, { budget: this.#budget(), maxBudget: this.maxBudget, capacity: this.maxBudget * POOL_PER_BUDGET, finestLod: this.finestLod });
@@ -127,6 +186,7 @@ class SplatNode extends NodeBase {
     }
 
     unload() {
+        if (this.borrowed) return;
         this.#loadId++;
         this.splats?.removeFromParent();
         this.splats?.dispose();
@@ -154,6 +214,23 @@ class SplatNode extends NodeBase {
 
 class TilesetNode extends NodeBase {
     tileset = null;
+
+    borrowAsset(source) {
+        if (!source.tileset) return;
+        const tileset = new Tileset(this.ctx.renderer, { errorTarget:this.#errorTarget() });
+        const release = tileset.borrowStream(source.tileset);
+        tileset.setSky(this.ctx.sky);
+        tileset.unitFrame = this.object.parent;
+        this.object.add(tileset);
+        this.tileset = tileset;
+        this.loading = Promise.resolve();
+        return () => {
+            release();
+            tileset.removeFromParent();
+            tileset.dispose();
+            this.tileset = this.loading = null;
+        };
+    }
 
     async load() {
         const tileset = new Tileset(this.ctx.renderer, { errorTarget: this.#errorTarget() });
@@ -285,14 +362,28 @@ class EffectNode extends NodeBase {
         }
     }
 
+    borrowAsset(source) {
+        if (source.texture === undefined) return;
+        this.textureSource = source;
+        this.texture = source.texture;
+        return () => { this.textureSource = this.texture = undefined; };
+    }
+
     #overlayTexture() {
+        if (this.textureSource) return (this.texture = this.textureSource.texture);
         if (this.texture !== undefined || !this.props.src) return this.texture ?? null;
         this.texture = null;
         new TextureLoader().load(this.ctx.assetUrl(this.props.src), (texture) => {
+            if (this.disposed) return texture.dispose();
             texture.colorSpace = SRGBColorSpace;
             this.texture = texture;
         });
         return null;
+    }
+
+    dispose() {
+        if (!this.textureSource) this.texture?.dispose();
+        super.dispose();
     }
 
     render(nodeById) {
@@ -463,6 +554,14 @@ class FlightNode extends NodeBase {
 class DatasetNode extends NodeBase {
     lines = null;
 
+    borrowAsset(source) {
+        if (!source.lines) return;
+        const progress = source.lines.progress;
+        const release = borrowObject(this, source, 'lines', () => { source.lines.progress = progress; });
+        this.lines.progress = this.props.progress ?? 1;
+        return release;
+    }
+
     async load() {
         const p = this.props;
         if (p.view !== 'lines') return this.ctx.warnOnce(`Dataset view "${p.view}" is not drawn yet`);
@@ -494,6 +593,28 @@ class VideoNode extends NodeBase {
         super(def, ctx);
         this.screen = this.props.src ? new Group() : this.#placeholder();
         this.object.add(this.screen);
+    }
+
+    lendMediaTo(next) {
+        if (!this.relief) return;
+        return lendMediaActor(this, next, [this.relief.video,this.#soundElement], () => {
+            const playing = this.#playing, wasPlaying = this.#wasPlaying, visible = this.screen.visible;
+            const soundElement = this.#soundElement;
+            this.#playing = this.#wasPlaying = false;
+            return () => {
+                this.#playing = playing;
+                this.#wasPlaying = wasPlaying;
+                this.screen.visible = visible;
+                if (!soundElement && this.#soundElement) {
+                    this.#soundElement.pause();
+                    this.#soundElement.removeAttribute('src');
+                    this.#soundElement.load();
+                    this.sound.disconnect();
+                    this.sound.removeFromParent();
+                    this.#soundElement = this.sound = null;
+                }
+            };
+        });
     }
 
     async load() {
@@ -576,6 +697,20 @@ class AudioNode extends NodeBase {
     sound = null;
     #wasPlaying = false;
     #fromStart = true;
+
+    lendMediaTo(next) {
+        if (!this.element) return;
+        return lendMediaActor(this, next, [this.element], () => {
+            const wasPlaying = this.#wasPlaying, fromStart = this.#fromStart, visible = this.screen?.visible;
+            this.#wasPlaying = false;
+            this.#fromStart = true;
+            return () => {
+                this.#wasPlaying = wasPlaying;
+                this.#fromStart = fromStart;
+                if (this.screen) this.screen.visible = visible;
+            };
+        });
+    }
 
     async prepareSource(source, signal) {
         signal.throwIfAborted();
@@ -864,6 +999,12 @@ class PlainNode extends NodeBase {
 
 class ModelNode extends NodeBase {
     model = null;
+
+    borrowAsset(source) {
+        if (!source.model) return;
+        const visible = source.model.visible;
+        return borrowObject(this, source, 'model', () => { source.model.visible = visible; });
+    }
 
     async load() {
         const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
