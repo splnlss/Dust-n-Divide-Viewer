@@ -50,6 +50,9 @@ export class World extends Group {
     #onStoryPoint;
     #nodes = new Map();
     #onCamera = [];
+    #actionScope;
+    #mediaScopes;
+    #modeScope;
     #timers = [];
     #tweens = [];
     #flights = [];
@@ -81,7 +84,7 @@ export class World extends Group {
         super();
         if (trackTransforms) this.#transformSources = new Map();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
-        this.#ctx = { renderer, story, camera, audioListener, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#emit(id, event), windMps: [0, 0, 0] };
+        this.#ctx = { renderer, story, camera, audioListener, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#inScope(this.#mediaScopes?.get(id), this.#emit, id, event), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
@@ -211,10 +214,30 @@ export class World extends Group {
         return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
     }
 
-    hasPendingActions() {
-        if (this.#timers.length || this.#tweens.length || this.#flights.length || this.#pendingOpen || this.#wantDiorama) return true;
-        if (this.#modes.progress > 0 && this.#modes.progress < 1) return true;
-        for (const node of this.#nodes.values()) if (node.mediaPlaying) return true;
+    // Delayed actions, nested events and media completions inherit their
+    // initiating dispatch. A caller can observe one event in a running World.
+    emitTracked(id, event) {
+        const scope = Symbol('event');
+        this.#mediaScopes ??= new Map();
+        this.#inScope(scope, this.#emit, id, event);
+        return () => this.hasPendingActions(scope);
+    }
+
+    #inScope(scope, run, ...args) {
+        const previous = this.#actionScope;
+        this.#actionScope = scope;
+        try { return run.call(this, ...args); }
+        finally { this.#actionScope = previous; }
+    }
+
+    hasPendingActions(scope) {
+        const matches = work => work && (!scope || work.scope === scope);
+        if (this.#timers.some(matches) || this.#tweens.some(matches) || this.#flights.some(matches) ||
+            matches(this.#pendingOpen) || matches(this.#wantDiorama)) return true;
+        if ((!scope || this.#modeScope === scope) && this.#modes.inTransition) return true;
+        for (const [id, node] of this.#nodes) {
+            if (node.mediaPlaying && (!scope || this.#mediaScopes?.get(id) === scope)) return true;
+        }
         return false;
     }
 
@@ -253,12 +276,12 @@ export class World extends Group {
         this.#timeS += dtS;
         for (const timer of this.#timers.filter((t) => t.atS <= this.#timeS)) {
             this.#timers.splice(this.#timers.indexOf(timer), 1);
-            this.#run(timer.action);
+            this.#inScope(timer.scope, this.#run, timer.action);
         }
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
-        this.#stepPendingOpen(camera);
-        this.#stepWantDiorama();
+        if (this.#pendingOpen) this.#inScope(this.#pendingOpen.scope, this.#stepPendingOpen, camera);
+        if (this.#wantDiorama) this.#inScope(this.#wantDiorama.scope, this.#stepWantDiorama);
         this.#stepDiorama(dtS);
         this.#stepWind(dtS);
         this.updateMatrixWorld();
@@ -397,6 +420,7 @@ export class World extends Group {
         if (this.#modes.progress === 0) this.#dioramaNode = this.#dioramaCandidate();
         const sphere = this.#dioramaNode?.boundingSphere();
         if (!sphere) return false;
+        this.#modeScope = this.#actionScope;
         const frame = this.#dioramaFrames.get(this.#dioramaNode);
         if (frame) {
             if (this.#modes.progress === 0) this.#gatherInFront(frame);
@@ -437,6 +461,7 @@ export class World extends Group {
 
     flip() {
         if (!this.canFlip) return false;
+        this.#modeScope = this.#actionScope;
         const right = new Vector3(1, 0, 0).applyQuaternion(this.#ctx.camera.getWorldQuaternion(new Quaternion())).setY(0);
         if (!this.flipped && right.lengthSq() > 1e-6) this.#modes.turnAxis.copy(right.normalize());
         this.#modes.turnTarget = this.flipped ? 0 : 1;
@@ -597,7 +622,7 @@ export class World extends Group {
         for (const rule of this.#rules) {
             if (rule.when.node !== id || rule.when.event !== event) continue;
             for (const action of rule.then) {
-                if (action.delayS > 0) this.#timers.push({ atS: this.#timeS + action.delayS, action });
+                if (action.delayS > 0) this.#timers.push({ scope:this.#actionScope, atS: this.#timeS + action.delayS, action });
                 else this.#run(action);
             }
         }
@@ -610,7 +635,7 @@ export class World extends Group {
             else if (action.do === 'goToStoryPoint') this.#goToStoryPoint(args.point);
             else if (action.do === 'next') this.next();
             else if (action.do === 'back') this.back();
-            else if (action.do === 'diorama') this.#wantDiorama = { on: args.on ?? true, flipped: args.flipped ?? false, turnTo: args.turnTo ?? null, turned: false };
+            else if (action.do === 'diorama') this.#wantDiorama = { scope:this.#actionScope, on: args.on ?? true, flipped: args.flipped ?? false, turnTo: args.turnTo ?? null, turned: false };
             else if (action.do === 'face') this.#placeInFront(args.node, args.distanceM, args.heightM);
             else if (action.do === 'emit') this.#emit(args.node, args.event);
             else if (action.do === 'preload') this.#preload(args.node);
@@ -619,6 +644,9 @@ export class World extends Group {
         }
         const node = this.#nodes.get(action.node);
         if (!node) return this.#warnOnce(`No node "${action.node}"`);
+        if (this.#mediaScopes && (action.do === 'play' || action.do === 'resume') && 'mediaPlaying' in node) {
+            this.#mediaScopes.set(node.def.id, this.#actionScope);
+        }
         switch (action.do) {
             case 'show':
                 node.object.visible = true;
@@ -739,7 +767,7 @@ export class World extends Group {
         if (uniforms && node.uniforms) {
             this.#tweens = this.#tweens.filter((tween) => tween.node !== node);
             const from = Object.fromEntries(Object.keys(uniforms).map((key) => [key, structuredClone(node.uniforms[key] ?? uniforms[key])]));
-            const tween = { node, from, to: uniforms, durationS, elapsedS: 0 };
+            const tween = { scope:this.#actionScope, node, from, to: uniforms, durationS, elapsedS: 0 };
             this.#tweens.push(tween);
             this.#stepTween(tween, 0);
         }
@@ -755,7 +783,7 @@ export class World extends Group {
         }
         if (f < 1) return;
         this.#tweens.splice(this.#tweens.indexOf(tween), 1);
-        if (tween.durationS > 0) this.#emit(tween.node.def.id, 'ended');
+        if (tween.durationS > 0) this.#inScope(tween.scope, this.#emit, tween.node.def.id, 'ended');
     }
 
     #transform(node, { position, quaternion, scale, durationS = 0, keys: path, easing, loop = false }) {
@@ -768,7 +796,7 @@ export class World extends Group {
     #fly(node, path, object = node.target === 'camera' ? null : this.#nodes.get(node.target)?.object) {
         if (object === undefined) return this.#warnOnce(`Flight ${node.def.id} has no target "${node.target}"`);
         this.#flights = this.#flights.filter((flight) => flight.node !== node);
-        const flight = { node, path, object, elapsedS: 0, pose: null };
+        const flight = { scope:this.#actionScope, node, path, object, elapsedS: 0, pose: null };
         this.#flights.push(flight);
         this.#stepFlight(flight, 0);
     }
@@ -824,7 +852,7 @@ export class World extends Group {
         }
         this.#ensureLoaded(splatNode);
         this.#endLoading();
-        this.#pendingOpen = { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
+        this.#pendingOpen = { scope:this.#actionScope, node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
     }
 
     #isOpen(site, splatNode) {
@@ -1057,7 +1085,7 @@ export class World extends Group {
         if (!flight.path.done(flight.elapsedS)) return;
         this.#flights.splice(this.#flights.indexOf(flight), 1);
         if (!flight.object && flight.node.returnControl !== false) this.#releaseCamera = true;
-        if (flight.path.durationS > 0) this.#emit(flight.node.def.id, 'ended');
+        if (flight.path.durationS > 0) this.#inScope(flight.scope, this.#emit, flight.node.def.id, 'ended');
     }
 
     #warnOnce(message) {
