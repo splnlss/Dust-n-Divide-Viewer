@@ -49,6 +49,7 @@ export class World extends Group {
     #onNavigate;
     #onStoryPoint;
     #nodes = new Map();
+    #authoringNodes;
     #onCamera = [];
     #actionScope;
     #mediaScopes;
@@ -90,7 +91,9 @@ export class World extends Group {
         this.#onNavigate = onNavigate;
         this.#onStoryPoint = onStoryPoint;
         this.#modes = new ModeSwitch(options.diorama);
-        this.#build(scene.nodes ?? [], this);
+        const nodes = scene.nodes ?? [];
+        if (trackTransforms && !this.#rules.length) this.#authoringNodes = structuredClone(nodes);
+        this.#build(nodes, this);
         const firstLook = this.#nodes.get(this.#sequence[0])?.props.space;
         if (firstLook) {
             this.#space = this.#spaceTarget = 1;
@@ -170,6 +173,53 @@ export class World extends Group {
     // Resolve live objects by document identity, independently of mesh names.
     actorObject(id) {
         return this.#nodes.get(id)?.object;
+    }
+
+    // Only an idle authoring base can change its empty Groups in place. All
+    // asset, behavior, reparenting, and sibling order changes require staging.
+    reconcileGroupLeaves(nodes) {
+        if (!this.#authoringNodes || this.#point) return false;
+        function index(defs, parent, result = new Map()) {
+            for (const def of defs) {
+                const {children, ...fields} = def;
+                result.set(def.id, {def, parent, fields:JSON.stringify(fields), leaf:def.type === 'Group' && !children?.length});
+                if (children) index(children, def.id, result);
+            }
+            return result;
+        }
+        const before = index(this.#authoringNodes);
+        const after = index(nodes);
+        const remove = [];
+        const add = [];
+        const retained = [];
+        for (const [id, old] of before) {
+            const next = after.get(id);
+            if (next) {
+                if (next.parent !== old.parent || next.fields !== old.fields) return false;
+                retained.push(id);
+            } else {
+                const node = this.#nodes.get(id);
+                if (!old.leaf || node.object.children.length) return false;
+                remove.push(node);
+            }
+        }
+        let cursor = 0;
+        for (const [id, next] of after) {
+            if (before.has(id)) {
+                if (retained[cursor++] !== id) return false;
+            } else {
+                if (!next.leaf || (next.parent && !before.has(next.parent))) return false;
+                add.push(next);
+            }
+        }
+        for (const node of remove) {
+            node.object.removeFromParent();
+            this.#nodes.delete(node.def.id);
+            node.dispose();
+        }
+        for (const {def, parent} of add) this.#build([def], parent ? this.actorObject(parent) : this);
+        this.#authoringNodes = structuredClone(nodes);
+        return true;
     }
 
     prepareFlightEdit(id, props) {
