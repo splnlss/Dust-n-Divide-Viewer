@@ -52,6 +52,8 @@ export class XRNavigation {
     budgetSource = null;
     budget = 0;
     snapArmed = true;
+    pinned = false;
+    turnInput = 0;
     placed = false;
     aiming = new Map();
     headWorldMat = mat4();
@@ -127,6 +129,10 @@ export class XRNavigation {
     }
 
     teleport(frame, space, headLocal) {
+        if (this.pinned) {
+            this.aiming.clear();
+            return;
+        }
         const session = this.renderer.xr.getSession();
         for (const [src, aim] of this.aiming) {
             if (aim.release) {
@@ -153,7 +159,8 @@ export class XRNavigation {
         let mx = 0,
             mz = 0,
             turn = 0,
-            my = 0;
+            my = 0,
+            stickX = 0;
         this.budgetDir = 0;
         for (const src of this.renderer.xr.getSession().inputSources) {
             const buttons = src.gamepad?.buttons;
@@ -169,6 +176,7 @@ export class XRNavigation {
             if (!axes || axes.length < 4) continue;
             const x = axes[2],
                 y = axes[3];
+            if (Math.abs(x) > Math.abs(stickX)) stickX = x;
             if (src.handedness === 'left') {
                 const m = Math.hypot(x, y);
                 if (m > DEADZONE) {
@@ -183,6 +191,8 @@ export class XRNavigation {
                 my = -Math.sign(y) * k * k;
             }
         }
+        this.turnInput = this.pinned && Math.abs(stickX) > DEADZONE ? (Math.sign(stickX) * (Math.abs(stickX) - DEADZONE)) / (1 - DEADZONE) : 0;
+        if (this.pinned) return;
         if (this.opts.smoothTurn) {
             if (Math.abs(turn) > DEADZONE) {
                 const world = this.headWorld(headLocal);

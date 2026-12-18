@@ -62,6 +62,7 @@ export class FlyControls {
             'wheel',
             (e) => {
                 e.preventDefault();
+                if (!this.enabled) return;
                 const px = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1);
                 const k = e.ctrlKey ? 0.005 : 0.00125;
                 this.move(-px * k * this.speed, 0, 0);
@@ -127,6 +128,7 @@ export class FlyControls {
     }
 
     update(dt) {
+        if (!this.enabled) return;
         const k = this.keys;
         const f = (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0);
         const r = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0);

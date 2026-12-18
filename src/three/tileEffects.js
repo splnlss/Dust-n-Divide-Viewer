@@ -8,8 +8,10 @@ import {
     dFdy,
     float,
     materialColor,
+    materialRoughness,
     mix,
     normalView,
+    normalWorldGeometry,
     normalize,
     select,
     texture,
@@ -23,6 +25,7 @@ import {
     positionWorld,
     smoothstep,
     step,
+    time,
     uniform,
     varying,
     vec3,
@@ -54,6 +57,16 @@ const SCULPT_START_HEIGHT = 0.15;
 const RIVER_NOISE_PER_M = 0.15;
 const RIVER_ROUGHNESS = 0.08;
 const RIVER_FRONT = 0.03;
+const RIVER_FOAM = 0.45;
+const RIVER_GLINT = 0.5;
+const RIVER_ROUGHNESS_WET = 0.12;
+const RIPPLES_PER_REACH = 70;
+const RIPPLE_CYCLES_PER_S = 1.1;
+const SNOW_PATCHES_PER_REACH = 9;
+const SNOW_PATCHINESS = 0.06;
+const SNOW_LINE_BAND = 0.05;
+const SNOW_OPACITY = 0.94;
+const SNOW_ON_STEEP = 0.5;
 const EDGE_WIDTH = 0.06;
 const CRACK_ID_RANGE = 1000;
 const SAME_ID = 0.02;
@@ -77,7 +90,14 @@ export class TileEffects {
     sculptRim = uniform(0);
     rivers = uniform(1);
     riverbed = uniform(new Color(0.24, 0.17, 0.11));
-    riverWater = uniform(new Color(0.25, 0.62, 1));
+    riverWater = uniform(new Color(0.2, 0.5, 0.68));
+    riverDeep = uniform(new Color(0.06, 0.22, 0.36));
+    riverGlint = uniform(new Color(0.8, 0.92, 1));
+    snow = uniform(0);
+    snowColor = uniform(new Color(0.93, 0.96, 1));
+    reach = uniform(1);
+    reliefMean = uniform(0);
+    reliefPeak = uniform(1);
     edgeCenter = uniform(new Vector2());
     edgeRadius = uniform(1e9);
     edgeFeather = uniform(1);
@@ -195,7 +215,22 @@ export class TileEffects {
         const flowed = smoothstep(0, RIVER_FRONT, ahead);
         const formed = varying(shaped);
         const painted = mix(this.clay, materialColor.rgb, smoothstep(0.55, 1, formed));
-        const watered = isRiver ? mix(this.riverbed, this.riverWater, flowed) : painted;
+        const acrossReach = rest.div(this.reach);
+        const patches = mx_noise_float(acrossReach.mul(SNOW_PATCHES_PER_REACH)).mul(0.5).add(0.5);
+        const aboveDome = length(rest.sub(this.sculptCenter)).sub(this.sculptRadius);
+        const towardPeak = aboveDome.sub(this.reliefMean).div(this.reliefPeak.sub(this.reliefMean).max(1e-6));
+        const belowPeak = clamp(float(1).sub(towardPeak).mul(0.5), 0, 1);
+        const snowOrder = belowPeak.mul(1 - SNOW_PATCHINESS).add(patches.mul(SNOW_PATCHINESS));
+        const belowSnowLine = smoothstep(0, SNOW_LINE_BAND, this.snow.mul(1 + SNOW_LINE_BAND).sub(snowOrder));
+        const flatness = smoothstep(0.3, 0.75, normalWorldGeometry.y.abs());
+        const snowed = belowSnowLine.mul(mix(SNOW_ON_STEEP, 1, flatness)).mul(SNOW_OPACITY);
+        const ripplesAt = acrossReach.mul(RIPPLES_PER_REACH);
+        const flowing = time.mul(RIPPLE_CYCLES_PER_S);
+        const ripple = mx_noise_float(vec3(ripplesAt.x, ripplesAt.y.add(flowing), ripplesAt.z)).mul(0.5).add(0.5);
+        const sparkle = mx_noise_float(vec3(ripplesAt.x.mul(2.3), ripplesAt.y.mul(2.3).add(flowing.mul(1.7)), ripplesAt.z.mul(2.3))).mul(0.5).add(0.5);
+        const water = mix(mix(this.riverDeep, this.riverWater, ripple), this.riverGlint, smoothstep(0.7, 0.9, sparkle).mul(RIVER_GLINT));
+        const foam = flowed.mul(float(1).sub(smoothstep(RIVER_FRONT, RIVER_FRONT * 4, ahead))).mul(RIVER_FOAM);
+        const watered = isRiver ? mix(mix(this.riverbed, this.snowColor, snowed), mix(water, this.riverGlint, foam), flowed) : mix(painted, this.snowColor, snowed);
         nodes.colorNode = vec4(mix(watered, layer.rgb, cover).mul(this.tint).mul(this.exposure), materialColor.a);
         const moundNormal = normalize(mix(vec3(0, 1, 0), normalize(varying(fromCenter)), SCULPT_START_HEIGHT));
         const sphereNormal = normalize(cameraViewMatrix.mul(vec4(moundNormal, 0)).xyz);
@@ -203,6 +238,7 @@ export class TileEffects {
         nodes.maskNode = whole.or(notDustYet.and(onOpenCrack.not()).and(rigid)).and(distance.lessThan(revealCut)).and(this.opacity.greaterThan(0));
         nodes.outputNode = this.fadeToBackground();
         if (standard) nodes.emissiveNode = this.edgeColor.mul(revealEdge);
+        if (standard && isRiver) nodes.roughnessNode = mix(materialRoughness, RIVER_ROUGHNESS_WET, flowed);
         return nodes;
     }
 

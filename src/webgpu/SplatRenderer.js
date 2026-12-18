@@ -8,8 +8,13 @@ const QUAD_INDICES = [0, 1, 2, 2, 1, 3];
 const VIEW_STRIDE = 256;
 const VIEW_SIZE = 208;
 const MAX_VIEWS = 2;
-const FRAME_SIZE = 224;
+export const SCENE_SLOTS = 16;
+export const SCENE_SHIFT = 28;
+const SCENE_FLOATS = 28;
+const FRAME_HEAD_FLOATS = 44;
+const FRAME_SIZE = (FRAME_HEAD_FLOATS + SCENE_SLOTS * SCENE_FLOATS) * 4;
 const NO_GATHER = new Float32Array(12);
+const LENT_BUFFER_GRACE_MS = 20000;
 const OVERLAY_STRIDE = 28;
 export const OVERLAY_MAX_VERTICES = 4096;
 const PICK_SIZE = 112;
@@ -124,6 +129,10 @@ export class SplatRenderer {
     viewData = new Float32Array((VIEW_STRIDE * MAX_VIEWS) / 4);
     tmpA = mat4();
     tmpB = mat4();
+    sceneData = new Float32Array(SCENE_SLOTS * SCENE_FLOATS);
+    sortedScenes = new Float32Array(SCENE_SLOTS * SCENE_FLOATS);
+    layouts = null;
+    drawLimit;
     static bytesPerSplat = BYTES_PER_SPLAT;
     get info() {
         return `WebGPU, ${this.f16 ? 'f16' : 'f32'} fragment${this.sortSkip ? `, sortskip ${this.sortSkip}` : ''}`;
@@ -156,20 +165,16 @@ export class SplatRenderer {
         this.sortSkip = opts.sortSkip ?? 0;
         const perDraw = 4;
         const bindLimit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
-        this.maxDraw = Math.max(1, Math.min(opts.maxDraw ?? this.capacity, this.capacity, Math.floor(bindLimit / perDraw)));
+        this.drawLimit = Math.floor(bindLimit / perDraw);
+        this.maxDraw = Math.max(1, Math.min(opts.maxDraw ?? this.capacity, this.capacity, this.drawLimit));
         const S = GPUBufferUsage.STORAGE;
         const buf = (label, size, usage) => device.createBuffer({ label, size, usage });
-        this.splatA = buf('splatA', this.capacity * 16, S);
-        this.splatB = buf('splatB', this.capacity * 16, S);
-        this.activeIds = buf('activeIds', this.maxDraw * 4, S);
-        this.keys = buf('keys', this.maxDraw * 4, S);
-        this.order = buf('order', this.maxDraw * 4, S);
+        this.makeSplatBuffers();
+        this.makeDrawBuffers();
         // Indexed quads, not instances: 18% faster on Quest 3; indices built on GPU as uploading them OOMs Firefox WebGPU.
         this.indexBuffer = buf('indices', DRAW_BATCH * QUAD_INDICES.length * 4, GPUBufferUsage.INDEX | S);
-        this.drawBatches = Math.ceil(this.maxDraw / DRAW_BATCH);
         this.hist = buf('hist', this.sortBins * 4, S | GPUBufferUsage.COPY_DST);
         this.sums = buf('sums', this.top * 65 * 4, S);
-        this.drawArgs = buf('drawArgs', (8 + 5 * this.drawBatches) * 4, S | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC);
         this.statsBuf = buf('stats', 16, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
         const U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
         this.frameUniform = buf('frame', FRAME_SIZE, U);
@@ -188,6 +193,58 @@ export class SplatRenderer {
             this.queryResolve = buf('queryResolve', 32, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC);
             this.queryRead = buf('queryRead', 32, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
         }
+    }
+    makeSplatBuffers() {
+        this.splatA = this.device.createBuffer({ label: 'splatA', size: this.capacity * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        this.splatB = this.device.createBuffer({ label: 'splatB', size: this.capacity * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    }
+    makeDrawBuffers() {
+        const S = GPUBufferUsage.STORAGE;
+        const buf = (label, size, usage) => this.device.createBuffer({ label, size, usage });
+        this.activeIds = buf('activeIds', this.maxDraw * 4, S);
+        this.keys = buf('keys', this.maxDraw * 4, S);
+        this.order = buf('order', this.maxDraw * 4, S);
+        this.drawBatches = Math.ceil(this.maxDraw / DRAW_BATCH);
+        this.drawArgs = buf('drawArgs', (8 + 5 * this.drawBatches) * 4, S | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+        this.device.queue.writeBuffer(this.drawArgs, 8, new Uint32Array([this.drawBatches]));
+    }
+    resize(capacity, maxDraw) {
+        const d = this.device;
+        capacity = Math.min(Math.max(capacity, this.capacity), SplatRenderer.maxCapacity(d));
+        maxDraw = Math.min(Math.max(maxDraw, this.maxDraw), this.drawLimit);
+        if (capacity > this.capacity) {
+            const lent = this.splatA;
+            const old = this.splatB;
+            const bytes = this.capacity * 16;
+            this.capacity = capacity;
+            this.makeSplatBuffers();
+            const encoder = d.createCommandEncoder();
+            encoder.copyBufferToBuffer(lent, 0, this.splatA, 0, bytes);
+            encoder.copyBufferToBuffer(old, 0, this.splatB, 0, bytes);
+            d.queue.submit([encoder.finish()]);
+            old.destroy();
+            setTimeout(() => lent.destroy(), LENT_BUFFER_GRACE_MS);
+            this.plyGroup = null;
+        }
+        if (maxDraw > this.maxDraw) {
+            for (const buffer of [this.activeIds, this.keys, this.order, this.drawArgs]) buffer.destroy();
+            this.maxDraw = maxDraw;
+            this.makeDrawBuffers();
+            this.numActive = 0;
+            this.sortDirty = true;
+        }
+        this.makeGroups();
+    }
+    makeGroups() {
+        const group = (bgl, buffers) => this.device.createBindGroup({ layout: bgl, entries: buffers.map((b, binding) => ({ binding, resource: 'buffer' in b ? b : { buffer: b } })) });
+        const l = this.layouts;
+        this.keyGroup = group(l.key, [this.frameUniform, this.splatA, this.activeIds, this.keys, this.hist]);
+        this.prefixGroup = group(l.prefix, [this.hist, this.sums, this.drawArgs]);
+        this.tiebreakGroup = group(l.tiebreak, [this.hist, this.order]);
+        this.scatterGroup = group(l.scatter, [this.frameUniform, this.activeIds, this.keys, this.hist, this.order]);
+        this.pickGroup = group(l.pick, [this.pickUniform, this.splatA, this.activeIds, this.pickResult]);
+        this.renderGroup = group(this.renderLayout, [{ buffer: this.viewUniform, offset: 0, size: VIEW_SIZE }, this.order, this.splatA, this.splatB]);
+        this.makeExpandGroup();
     }
     async init(formats, antialiased) {
         const [decodeSrc, expandSrc, sortSrc, renderSrc, plySrc, skySrc, overlaySrc, pickSrc, underlaySrc] = await Promise.all(
@@ -214,7 +271,7 @@ export class SplatRenderer {
         this.renderLayout = layout([un(0, V, true), ro(1, V), ro(2, V), ro(3, V)]);
         const compute = (label, code, entryPoint, bgl, constants) => d.createComputePipelineAsync({ label, layout: d.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module: d.createShaderModule({ label, code }), entryPoint, constants } });
         const prefixCode = stage(sortSrc, 1);
-        const prefixConst = { TOP: this.top, DRAW_BATCHES: this.drawBatches, DRAW_BATCH };
+        const prefixConst = { TOP: this.top, DRAW_BATCH };
         this.skyModule = d.createShaderModule({ label: 'sky', code: skySrc });
         this.skyLayout = layout([un(0, GPUShaderStage.FRAGMENT, true)]);
         this.overlayModule = d.createShaderModule({ label: 'overlay', code: overlaySrc });
@@ -238,22 +295,19 @@ export class SplatRenderer {
         ]);
         await Promise.all(formats.map((f) => this.prepare(f, antialiased)));
         const group = (bgl, buffers) => d.createBindGroup({ layout: bgl, entries: buffers.map((b, binding) => ({ binding, resource: 'buffer' in b ? b : { buffer: b } })) });
-        this.keyGroup = group(keyLayout, [this.frameUniform, this.splatA, this.activeIds, this.keys, this.hist]);
-        this.prefixGroup = group(prefixLayout, [this.hist, this.sums, this.drawArgs]);
-        this.tiebreakGroup = group(tiebreakLayout, [this.hist, this.order]);
-        this.scatterGroup = group(scatterLayout, [this.frameUniform, this.activeIds, this.keys, this.hist, this.order]);
         this.skyGroup = group(this.skyLayout, [{ buffer: this.skyUniform, offset: 0, size: 128 }]);
-        this.pickGroup = group(pickLayout, [this.pickUniform, this.splatA, this.activeIds, this.pickResult]);
         this.overlayGroup = group(this.overlayLayout, [{ buffer: this.overlayUniform, offset: 0, size: 80 }]);
-        this.renderGroup = group(this.renderLayout, [{ buffer: this.viewUniform, offset: 0, size: VIEW_SIZE }, this.order, this.splatA, this.splatB]);
+        this.layouts = { key: keyLayout, prefix: prefixLayout, tiebreak: tiebreakLayout, scatter: scatterLayout, pick: pickLayout };
         this.writeIndices();
-        this.makeExpandGroup();
+        this.makeGroups();
     }
     async uploadPly(floats, base, count, batchSplats) {
         const d = this.device;
         if (!this.plyStaging) {
             this.plyStaging = d.createBuffer({ label: 'ply staging', size: batchSplats * 56, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
             this.plyParams = d.createBuffer({ label: 'ply params', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        }
+        if (!this.plyGroup) {
             this.plyGroup = d.createBindGroup({
                 layout: this.plyPipeline.getBindGroupLayout(0),
                 entries: [
@@ -404,7 +458,7 @@ export class SplatRenderer {
             depthStencil: depthState(depth),
         };
     }
-    encodePick(encoder, model, pk) {
+    encodePick(encoder, model, pk, slot) {
         const f = this.pickData;
         const u = new Uint32Array(f.buffer);
         f.set(model, 0);
@@ -417,6 +471,7 @@ export class SplatRenderer {
         u[24] = this.numActive;
         f[25] = pk.width ?? 0.15;
         f[26] = pk.minAlpha ?? 0.3;
+        u[27] = slot;
         this.device.queue.writeBuffer(this.pickUniform, 0, f);
         this.device.queue.writeBuffer(this.pickResult, 0, new Uint32Array([0x7f800000]));
         const pass = encoder.beginComputePass({ label: 'pick' });
@@ -565,42 +620,53 @@ export class SplatRenderer {
         pass.dispatchWorkgroups(Math.ceil(this.numActive / 256));
         pass.end();
     }
-    writeFrameUniform(frame) {
+    packScenes(scenes) {
+        const f = this.sceneData.fill(0);
+        for (const [i, scene] of scenes.entries()) {
+            f.set(scene.model, i * SCENE_FLOATS);
+            f.set(scene.gather ?? NO_GATHER, i * SCENE_FLOATS + 16);
+        }
+    }
+    writeFrameUniform(frame, scenes) {
         const f = this.frameF32;
         const u = this.frameU32;
-        const invModel = invert(this.tmpB, frame.model);
         let ox = 0,
             oy = 0,
             oz = 0;
         const n = Math.min(frame.views.length, MAX_VIEWS);
         for (let v = 0; v < n; v++) {
             const view = frame.views[v];
-            multiply(this.tmpA, view.view, frame.model);
-            multiply(f.subarray(v * 16, v * 16 + 16), view.proj, this.tmpA);
+            multiply(f.subarray(v * 16, v * 16 + 16), view.proj, view.view);
             const inv = invert(this.tmpA, view.view);
             ox += inv[12] / n;
             oy += inv[13] / n;
             oz += inv[14] / n;
         }
         this.lastSort = this.sortPose(frame);
-        const cam = transformPoint(invModel, [ox, oy, oz]);
-        let far2 = 0,
-            near2 = 0;
-        for (let i = 0; i < 3; i++) {
-            const lo = this.boundsMin[i],
-                hi = this.boundsMax[i];
-            const dd = Math.max(Math.abs(cam[i] - lo), Math.abs(cam[i] - hi));
-            far2 += dd * dd;
-            const nd = cam[i] < lo ? lo - cam[i] : cam[i] > hi ? cam[i] - hi : 0;
-            near2 += nd * nd;
+        let farM = 1e-3,
+            nearM = scenes.length ? Infinity : 0;
+        for (const scene of scenes) {
+            const cam = transformPoint(invert(this.tmpB, scene.model), [ox, oy, oz]);
+            const scale = Math.hypot(scene.model[0], scene.model[1], scene.model[2]);
+            let far2 = 0,
+                near2 = 0;
+            for (let i = 0; i < 3; i++) {
+                const lo = scene.boundsMin[i],
+                    hi = scene.boundsMax[i];
+                const dd = Math.max(Math.abs(cam[i] - lo), Math.abs(cam[i] - hi));
+                far2 += dd * dd;
+                const nd = cam[i] < lo ? lo - cam[i] : cam[i] > hi ? cam[i] - hi : 0;
+                near2 += nd * nd;
+            }
+            farM = Math.max(farM, Math.sqrt(far2) * scale);
+            nearM = Math.min(nearM, Math.sqrt(near2) * scale);
         }
-        const far = Math.max(Math.sqrt(far2), 1e-3) * 1.01;
-        const nearModel = frame.near / Math.hypot(frame.model[0], frame.model[1], frame.model[2]);
-        const minDist = Math.min(Math.max(Math.sqrt(near2) * 0.99, nearModel, far * 2 ** -16), far * 0.5);
+        const far = farM * 1.01;
+        const minDist = Math.min(Math.max(nearM * 0.99, frame.near, far * 2 ** -16), far * 0.5);
         const octaves = Math.log2(far / minDist);
-        f[32] = cam[0];
-        f[33] = cam[1];
-        f[34] = cam[2];
+        f[32] = ox;
+        f[33] = oy;
+        f[34] = oz;
         u[35] = this.numActive;
         f[36] = Math.log2(far);
         f[37] = this.sortBins / octaves;
@@ -610,8 +676,8 @@ export class SplatRenderer {
         f[41] = frame.near;
         f[42] = 1.3;
         f[43] = this.minOpacity;
-        f.set(frame.gather ?? NO_GATHER, 44);
-        this.lastSort.gatherProgress = frame.gather?.[8] ?? 0;
+        f.set(this.sceneData, FRAME_HEAD_FLOATS);
+        this.sortedScenes.set(this.sceneData);
         this.device.queue.writeBuffer(this.frameUniform, 0, this.frameData);
     }
     sortPose(frame) {
@@ -633,7 +699,8 @@ export class SplatRenderer {
         const last = this.lastSort;
         if (this.sortDirty || !last || this.skipped >= this.sortSkip) return false;
         const now = this.sortPose(frame);
-        if (now.views !== last.views || (frame.gather?.[8] ?? 0) !== last.gatherProgress) return false;
+        if (now.views !== last.views) return false;
+        for (let i = 0; i < this.sceneData.length; i++) if (this.sceneData[i] !== this.sortedScenes[i]) return false;
         const moved = Math.hypot(now.x - last.x, now.y - last.y, now.z - last.z);
         const cos = now.fx * last.fx + now.fy * last.fy + now.fz * last.fz;
         return moved < 0.01 && cos > 0.9976;
@@ -709,17 +776,24 @@ export class SplatRenderer {
                 pickRequest = null;
             }
         }
-        const picking = pickRequest && !this.pickPending && this.numActive > 0 ? this.encodePick(encoder, frame.model, pickRequest) : null;
+        const scenes = frame.scenes ?? [{ model: frame.model, gather: frame.gather, boundsMin: this.boundsMin, boundsMax: this.boundsMax }];
+        const picked = scenes[pickRequest?.scene ?? 0];
+        if (pickRequest && !picked) {
+            pickRequest.resolve?.(null);
+            pickRequest = null;
+        }
+        const picking = pickRequest && !this.pickPending && this.numActive > 0 ? this.encodePick(encoder, picked.model, pickRequest, pickRequest.scene ?? 0) : null;
         const nViews = Math.min(frame.views.length, MAX_VIEWS);
+        this.packScenes(scenes);
         const sorting = !this.canReuseSort(frame);
         if (sorting) {
-            this.writeFrameUniform(frame);
+            this.writeFrameUniform(frame, scenes);
             this.sortDirty = false;
             this.skipped = 0;
         } else {
             this.skipped++;
         }
-        this.writeViewUniforms(frame);
+        if (draws) this.writeViewUniforms(frame);
         const timing = this.querySet && !this.queryPending && this.frameIndex % 8 === 0 ? this.querySet : null;
         const n = this.numActive;
         if (sorting) encoder.clearBuffer(this.hist);

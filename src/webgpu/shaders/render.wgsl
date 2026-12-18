@@ -50,7 +50,7 @@ fn vs(@builtin(vertex_index) vidx: u32) -> VOut {
   var out: VOut;
   out.pos = vec4f(0.0, 0.0, 2.0, 1.0);
 
-  let id = order[ii];
+  let id = order[ii] & 0x0fffffffu;
   let a = A[id];
   var pos = a.pos;
   var dotWeight = 0.0;
