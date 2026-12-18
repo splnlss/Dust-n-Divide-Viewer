@@ -60,6 +60,50 @@ const POOL_PER_BUDGET = 2;
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
 const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
 
+// Move only a loaded payload between actor roots. The actor transforms,
+// authored children, rules and callbacks continue to belong to their World.
+function borrowObject(node, source, field, restore = () => {}) {
+    const object = source[field];
+    if (!object) return;
+    const parent = object.parent;
+    node.object.add(object);
+    node[field] = object;
+    node.loading = Promise.resolve();
+    return () => {
+        restore();
+        parent.add(object);
+        node[field] = null;
+        node.loading = null;
+    };
+}
+
+// DOM media listeners and MediaElementAudioSourceNode belong to the actor
+// that created the element. Move them together so events reach the live World.
+function lendMediaActor(source, next, elements, captureFlags) {
+    const root = source.object, ctx = source.ctx;
+    const positions = elements.filter(Boolean).map(element => [element,element.currentTime]);
+    const restoreFlags = captureFlags();
+    for (const [element,time] of positions) {
+        element.pause();
+        if (time) element.currentTime = 0;
+    }
+    next.screen?.removeFromParent();
+    source.object = next.object;
+    source.ctx = next.ctx;
+    for (const part of [source.screen, source.sound]) if (part) next.object.add(part);
+    return () => {
+        for (const [element,time] of positions) {
+            element.pause();
+            if (element.currentTime !== time) element.currentTime = time;
+        }
+        source.object = root;
+        source.ctx = ctx;
+        for (const part of [source.screen, source.sound]) if (part) root.add(part);
+        if (next.screen) next.object.add(next.screen);
+        restoreFlags();
+    };
+}
+
 class NodeBase {
     disposed = false;
 
@@ -95,6 +139,23 @@ class SplatNode extends NodeBase {
         return this.props.maxBudget ?? Math.max(this.ctx.options.budget, this.ctx.options.xrBudget, this.props.budget ?? 0);
     }
 
+    get hasLoanableAsset() { return !!this.splats; }
+
+    borrowAsset(source) {
+        if (!source.splats) return;
+        const splats = source.splats;
+        const state = {};
+        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','focus','fog','gather','budget','finestLod']) {
+            state[key] = splats[key];
+        }
+        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather']) splats[field] = null;
+        splats.glow = 1;
+        const release = borrowObject(this, source, 'splats', () => Object.assign(splats, state));
+        this.borrowed = true;
+        this.apply();
+        return () => { this.borrowed = false; release(); };
+    }
+
     async load() {
         const loadId = ++this.#loadId;
         const splats = new GaussianSplats(this.ctx.renderer, { budget: this.#budget(), maxBudget: this.maxBudget, capacity: this.maxBudget * POOL_PER_BUDGET, finestLod: this.finestLod });
@@ -127,6 +188,7 @@ class SplatNode extends NodeBase {
     }
 
     unload() {
+        if (this.borrowed) return;
         this.#loadId++;
         this.splats?.removeFromParent();
         this.splats?.dispose();
@@ -154,6 +216,25 @@ class SplatNode extends NodeBase {
 
 class TilesetNode extends NodeBase {
     tileset = null;
+
+    get hasLoanableAsset() { return !!this.tileset; }
+
+    borrowAsset(source) {
+        if (!source.tileset) return;
+        const tileset = new Tileset(this.ctx.renderer, { errorTarget:this.#errorTarget() });
+        const release = tileset.borrowStream(source.tileset);
+        tileset.setSky(this.ctx.sky);
+        tileset.unitFrame = this.object.parent;
+        this.object.add(tileset);
+        this.tileset = tileset;
+        this.loading = Promise.resolve();
+        return () => {
+            release();
+            tileset.removeFromParent();
+            tileset.dispose();
+            this.tileset = this.loading = null;
+        };
+    }
 
     async load() {
         const tileset = new Tileset(this.ctx.renderer, { errorTarget: this.#errorTarget() });
@@ -285,14 +366,30 @@ class EffectNode extends NodeBase {
         }
     }
 
+    get hasLoanableAsset() { return this.texture !== undefined; }
+
+    borrowAsset(source) {
+        if (source.texture === undefined) return;
+        this.textureSource = source;
+        this.texture = source.texture;
+        return () => { this.textureSource = this.texture = undefined; };
+    }
+
     #overlayTexture() {
+        if (this.textureSource) return (this.texture = this.textureSource.texture);
         if (this.texture !== undefined || !this.props.src) return this.texture ?? null;
         this.texture = null;
         new TextureLoader().load(this.ctx.assetUrl(this.props.src), (texture) => {
+            if (this.disposed) return texture.dispose();
             texture.colorSpace = SRGBColorSpace;
             this.texture = texture;
         });
         return null;
+    }
+
+    dispose() {
+        if (!this.textureSource) this.texture?.dispose();
+        super.dispose();
     }
 
     render(nodeById) {
@@ -388,6 +485,14 @@ class ParticlesNode extends NodeBase {
         }
     }
 
+    dispose() {
+        if (this.box) {
+            this.box.removeFromParent();
+            this.box.dispose();
+        }
+        super.dispose();
+    }
+
     play() {
         this.playing = true;
         this.box?.restart();
@@ -455,6 +560,16 @@ class FlightNode extends NodeBase {
 class DatasetNode extends NodeBase {
     lines = null;
 
+    get hasLoanableAsset() { return !!this.lines; }
+
+    borrowAsset(source) {
+        if (!source.lines) return;
+        const progress = source.lines.progress;
+        const release = borrowObject(this, source, 'lines', () => { source.lines.progress = progress; });
+        this.lines.progress = this.props.progress ?? 1;
+        return release;
+    }
+
     async load() {
         const p = this.props;
         if (p.view !== 'lines') return this.ctx.warnOnce(`Dataset view "${p.view}" is not drawn yet`);
@@ -488,6 +603,30 @@ class VideoNode extends NodeBase {
         this.object.add(this.screen);
     }
 
+    get hasLoanableAsset() { return !!this.relief; }
+
+    lendMediaTo(next) {
+        if (!this.relief) return;
+        return lendMediaActor(this, next, [this.relief.video,this.#soundElement], () => {
+            const playing = this.#playing, wasPlaying = this.#wasPlaying, visible = this.screen.visible;
+            const soundElement = this.#soundElement;
+            this.#playing = this.#wasPlaying = false;
+            return () => {
+                this.#playing = playing;
+                this.#wasPlaying = wasPlaying;
+                this.screen.visible = visible;
+                if (!soundElement && this.#soundElement) {
+                    this.#soundElement.pause();
+                    this.#soundElement.removeAttribute('src');
+                    this.#soundElement.load();
+                    this.sound.disconnect();
+                    this.sound.removeFromParent();
+                    this.#soundElement = this.sound = null;
+                }
+            };
+        });
+    }
+
     async load() {
         if (!this.props.src) return;
         const relief = await VideoRelief.load(this.ctx.assetUrl(this.props.src), { squash: this.props.squash, tearM: this.props.tearM, loop: this.props.loop ?? true });
@@ -500,6 +639,10 @@ class VideoNode extends NodeBase {
             this.ctx.emit(this.def.id, 'ended');
         });
         if (this.#playing) this.play();
+    }
+
+    get mediaPlaying() {
+        return this.#playing && (!this.relief || !this.relief.video.paused);
     }
 
     play() {
@@ -542,7 +685,7 @@ class VideoNode extends NodeBase {
     #ensureSound() {
         if (this.#soundElement) return;
         this.#soundElement = Object.assign(document.createElement('audio'), { crossOrigin: 'anonymous', preload: 'auto', src: this.ctx.assetUrl(this.props.audio) });
-        this.sound = new PositionalAudio(listenerOn(this.ctx.camera));
+        this.sound = new PositionalAudio(this.ctx.audioListener ?? listenerOn(this.ctx.camera));
         this.sound.setRefDistance(AUDIO_REF_DISTANCE_M);
         this.sound.setMediaElementSource(this.#soundElement);
         this.object.add(this.sound);
@@ -565,8 +708,66 @@ class AudioNode extends NodeBase {
     #wasPlaying = false;
     #fromStart = true;
 
+    get hasLoanableAsset() { return !!this.element; }
+
+    lendMediaTo(next) {
+        if (!this.element) return;
+        return lendMediaActor(this, next, [this.element], () => {
+            const wasPlaying = this.#wasPlaying, fromStart = this.#fromStart, visible = this.screen?.visible;
+            this.#wasPlaying = false;
+            this.#fromStart = true;
+            return () => {
+                this.#wasPlaying = wasPlaying;
+                this.#fromStart = fromStart;
+                if (this.screen) this.screen.visible = visible;
+            };
+        });
+    }
+
+    async prepareSource(source, signal) {
+        signal.throwIfAborted();
+        let url;
+        try { url = new URL(this.ctx.assetUrl(source)); }
+        catch { throw new Error('Invalid media URL for ' + this.def.id + ': ' + source); }
+        if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Unsupported media URL: ' + source);
+        const probe = document.createElement(this.def.type === 'VideoPlane' ? 'video' : 'audio');
+        probe.crossOrigin = 'anonymous';
+        probe.preload = 'auto';
+        const listeners = new AbortController();
+        let timeout;
+        try {
+            await new Promise((resolve, reject) => {
+                const fail = (reason) => reject(new Error('Cannot play ' + this.def.id + ' (' + source + '): ' + reason));
+                probe.addEventListener('canplay', () => {
+                    const issue = this.#mediaIssue(probe, true);
+                    if (issue) fail(issue);
+                    else resolve();
+                }, { signal: listeners.signal });
+                probe.addEventListener('error', () => fail('media load failed'), { signal: listeners.signal });
+                signal.addEventListener('abort', () => reject(signal.reason), { signal: listeners.signal });
+                timeout = setTimeout(() => fail('media load timed out'), 12000);
+                probe.src = url.href;
+                probe.load();
+            });
+        } finally {
+            clearTimeout(timeout);
+            listeners.abort();
+            probe.removeAttribute('src');
+            probe.load();
+        }
+    }
+
+    get mediaPlaying() {
+        return !!this.element && !this.element.paused;
+    }
+
     play() {
         if (!this.element) this.#create();
+        else if (this.element.src !== this.ctx.assetUrl(this.props.src)) {
+            this.stop();
+            this.element.src = this.ctx.assetUrl(this.props.src);
+            this.element.load();
+        }
         if (this.element.ended || this.#pastEnd()) return;
         if (this.#fromStart && this.props.startS) this.element.currentTime = this.props.startS;
         this.#fromStart = false;
@@ -591,6 +792,13 @@ class AudioNode extends NodeBase {
         this.element.currentTime = 0;
     }
 
+    #mediaIssue(element, requireFullCut = false) {
+        const { startS = 0, endS } = this.props;
+        if (Number.isFinite(element.duration) && (element.duration <= startS || (requireFullCut && endS != null && element.duration < endS))) return 'the clip is shorter than its authored bounds';
+        if (this.def.type === 'VideoPlane' && !(element.videoWidth > 0 && element.videoHeight > 0)) return 'the clip has no video track';
+        return null;
+    }
+
     #pastEnd() {
         return this.props.endS != null && !this.#fromStart && this.element.currentTime >= this.props.endS;
     }
@@ -609,7 +817,7 @@ class AudioNode extends NodeBase {
     #create() {
         const p = this.props;
         this.element = this.createElement(this.ctx.assetUrl(p.src));
-        const listener = listenerOn(this.ctx.camera);
+        const listener = this.ctx.audioListener ?? listenerOn(this.ctx.camera);
         this.sound = p.placement === 'camera' ? new Audio(listener) : new PositionalAudio(listener);
         if (this.sound.setRefDistance) {
             this.sound.setRefDistance(p.refDistanceM ?? 1);
@@ -618,6 +826,16 @@ class AudioNode extends NodeBase {
         this.sound.setMediaElementSource(this.element);
         this.sound.setVolume(p.volume ?? 1);
         this.object.add(this.sound);
+        this.element.addEventListener('loadedmetadata', () => {
+            const issue = this.#mediaIssue(this.element);
+            if (issue) {
+                this.element.pause();
+                this.ctx.warnOnce('Cannot play ' + this.def.id + ' (' + this.props.src + '): ' + issue);
+            } else if (Number.isFinite(this.element.duration) && p.endS > this.element.duration) {
+                this.ctx.warnOnce('Playing ' + this.def.id + ' (' + this.props.src + ') to source end at ' + this.element.duration + ' s; authored end is ' + p.endS + ' s.');
+            }
+        });
+        this.element.addEventListener('error', () => this.ctx.warnOnce('Could not load ' + this.def.id + ' (' + this.props.src + ')'));
         this.element.addEventListener('ended', () => this.ctx.emit(this.def.id, 'ended'));
         if (p.endS != null)
             this.element.addEventListener('timeupdate', () => {
@@ -645,7 +863,9 @@ class VideoPlaneNode extends AudioNode {
 
     createElement(src) {
         const video = Object.assign(document.createElement('video'), { crossOrigin: 'anonymous', preload: 'auto', playsInline: true, loop: this.props.loop ?? false, muted: this.props.muted ?? false, src });
-        if (!this.props.heightM) video.addEventListener('loadedmetadata', () => this.screen.scale.setY((this.screen.scale.x * video.videoHeight) / video.videoWidth));
+        if (!this.props.heightM) video.addEventListener('loadedmetadata', () => {
+            if (video.videoWidth > 0 && video.videoHeight > 0) this.screen.scale.setY((this.screen.scale.x * video.videoHeight) / video.videoWidth);
+        });
         this.frames = new VideoFrames(video);
         this.screen.material.map = this.frames.texture;
         this.screen.material.color.set(0xffffff);
@@ -791,6 +1011,14 @@ class PlainNode extends NodeBase {
 
 class ModelNode extends NodeBase {
     model = null;
+
+    get hasLoanableAsset() { return !!this.model; }
+
+    borrowAsset(source) {
+        if (!source.model) return;
+        const visible = source.model.visible;
+        return borrowObject(this, source, 'model', () => { source.model.visible = visible; });
+    }
 
     async load() {
         const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);

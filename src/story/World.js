@@ -1,7 +1,7 @@
-import { Euler, Group, Matrix4, Quaternion, Sphere, Vector3 } from 'three/webgpu';
+import { Euler, Group, Matrix4, Object3D, Quaternion, Sphere, Vector3 } from 'three/webgpu';
 import { ModeSwitch } from '../modes.js';
 import { createNode } from './nodes.js';
-import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove } from '../transitions/moves.js';
+import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove, readCurveV1 } from '../transitions/moves.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 import { windSpeed } from './gusts.js';
 import { labelSprite } from './labels.js';
@@ -31,6 +31,7 @@ export function defaultAssetUrl(story, path) {
 const FRAME_PITCH_RAD = 25 / RAD_TO_DEG;
 const WARM_LIMIT_MS = 8000;
 const LOAD_RETRY_MS = 3000;
+const NO_TRANSFORMS = Object.freeze([]);
 const WIND_CHANGE_S = 3;
 const GUSTS_HZ = 0.15;
 
@@ -39,13 +40,24 @@ const windAt = ({ direction = [1, 0, 0], minMps = 0, maxMps = minMps, gustsHz = 
 export class World extends Group {
     cameraPose = null;
     #ctx;
+    #viewCamera;
     #rules;
     #sequence;
     #current = -1;
     #point = null;
+    #transformSources;
+    #transitionStarts = new Map();
     #onNavigate;
+    #onStoryPoint;
+    #onPassageOpen;
+    #holdPendingOpen = false;
     #nodes = new Map();
+    #assetLease;
+    #authoringNodes;
     #onCamera = [];
+    #actionScope;
+    #mediaScopes;
+    #modeScope;
     #timers = [];
     #tweens = [];
     #flights = [];
@@ -73,15 +85,20 @@ export class World extends Group {
     #spaceLook = {};
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
-    constructor({ renderer, story, scene, camera, xr = () => renderer.xr.isPresenting, visitor = null, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
+    constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onStoryPoint, onPassageOpen, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
         super();
+        if (trackTransforms) this.#transformSources = new Map();
         this.#visitor = visitor ?? (() => this.#visitorFromCamera());
-        this.#ctx = { renderer, story, camera, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#emit(id, event), windMps: [0, 0, 0] };
+        this.#ctx = { renderer, story, camera, audioListener, xr, sky: scene.sky ?? options.sky ?? STORY_DEFAULTS.sky, options: { ...STORY_DEFAULTS, ...options }, assetUrl: (path) => assetUrl(story, path), warnOnce: (message) => this.#warnOnce(message), emit: (id, event) => this.#inScope(this.#mediaScopes?.get(id), this.#emit, id, event), windMps: [0, 0, 0] };
         this.#rules = scene.graph?.rules ?? [];
         this.#sequence = scene.graph?.sequence ?? [];
         this.#onNavigate = onNavigate;
+        this.#onStoryPoint = onStoryPoint;
+        this.#onPassageOpen = onPassageOpen;
         this.#modes = new ModeSwitch(options.diorama);
-        this.#build(scene.nodes ?? [], this);
+        const nodes = scene.nodes ?? [];
+        if (trackTransforms && !this.#rules.length) this.#authoringNodes = structuredClone(nodes);
+        this.#build(nodes, this);
         const firstLook = this.#nodes.get(this.#sequence[0])?.props.space;
         if (firstLook) {
             this.#space = this.#spaceTarget = 1;
@@ -89,11 +106,56 @@ export class World extends Group {
         }
     }
 
-    async load({ onProgress = () => {}, waitForTiles = true } = {}) {
+    #matchingAsset(previous, id, node) {
+        const source = previous?.#nodes.get(id);
+        if (!source || !source.hasLoanableAsset || source.def.type !== node.def.type ||
+            JSON.stringify(source.props) !== JSON.stringify(node.props)) return;
+        if (['src', 'audio'].some(field => node.props[field] &&
+            this.#ctx.assetUrl(node.props[field]) !== previous.#ctx.assetUrl(node.props[field]))) return;
+        return source;
+    }
+
+    // Both Worlds use the same renderer. The lender must be parked until
+    // release; it retains ownership of every streamed or decoded asset.
+    borrowLoadedAssets(previous) {
+        if (this.#assetLease || previous.#assetLease || this === previous) throw new Error('The World already has an asset lease.');
+        if (previous.#ctx.renderer !== this.#ctx.renderer) throw new Error('Worlds must share a renderer to borrow loaded assets.');
+        const returns = [];
+        const release = () => {
+            if (this.#assetLease !== release) return;
+            this.#assetLease = previous.#assetLease = undefined;
+            // Three caches render objects per camera and scene. Drop those
+            // bindings before returning shared geometry and materials.
+            this.traverse(object => Object3D.prototype.dispose.call(object));
+            for (const giveBack of returns.reverse()) giveBack();
+        };
+        this.#assetLease = previous.#assetLease = release;
+        try {
+            for (const [id, node] of this.#nodes) {
+                const source = this.#matchingAsset(previous, id, node);
+                if (!source || node.loading) continue;
+                if (source.lendMediaTo) {
+                    const giveBack = source.lendMediaTo(node);
+                    if (!giveBack) continue;
+                    this.#nodes.set(id, source);
+                    returns.push(() => { this.#nodes.set(id, node); giveBack(); });
+                } else {
+                    const giveBack = node.borrowAsset(source);
+                    if (giveBack) returns.push(giveBack);
+                }
+            }
+        } catch (error) {
+            release();
+            throw error;
+        }
+        return release;
+    }
+
+    async load({ onProgress = () => {}, waitForTiles = true, borrowFrom } = {}) {
         this.updateMatrixWorld(true);
         const loads = [];
         for (const node of this.#nodes.values()) {
-            if (node.load && (this.#shown(node) || node.props.preload)) loads.push(this.#ensureLoaded(node));
+            if (node.load && (this.#shown(node) || node.props.preload) && !this.#matchingAsset(borrowFrom, node.def.id, node)) loads.push(this.#ensureLoaded(node));
         }
         const steps = loads.length + 2;
         let done = 0;
@@ -104,6 +166,13 @@ export class World extends Group {
         this.updateMatrixWorld(true);
         await this.#ctx.renderer.compileAsync(this.parent ?? this, this.#ctx.camera);
         onProgress(1);
+    }
+
+    async verifyDraftAssets() {
+        const nodes = [...this.#nodes.values()];
+        await Promise.all(nodes.map(node => node.loading));
+        const failed = nodes.find(node => node.loadError);
+        if (failed) throw new Error('Could not load ' + failed.def.id + ': ' + failed.loadError.message);
     }
 
     async #warmTilesets() {
@@ -121,10 +190,10 @@ export class World extends Group {
         nodes.forEach((node, i) => (node.tileset.opacity = opacity[i]));
     }
 
-    start() {
+    start(point = this.#sequence[0]) {
         this.#placeAttention();
         this.#emit('scene', 'start');
-        if (this.#sequence.length) this.#goToStoryPoint(this.#sequence[0]);
+        if (point) this.#goToStoryPoint(point);
     }
 
     next() {
@@ -139,8 +208,88 @@ export class World extends Group {
         return true;
     }
 
-    goToStoryPoint(id) {
-        this.#goToStoryPoint(id);
+    goToStoryPoint(id, { replayTransition = false } = {}) {
+        this.#goToStoryPoint(id, replayTransition);
+    }
+
+    // A host can validate a draft with an isolated camera, then present it through
+    // its existing camera. Move only objects the world owns.
+    setCamera(camera, viewCamera = camera) {
+        this.#ctx.camera = camera;
+        this.#viewCamera = viewCamera;
+        for (const object of this.#onCamera) viewCamera.add(object);
+        if (this.#screen) viewCamera.add(this.#screen);
+    }
+
+    // Resolve live objects by document identity, independently of mesh names.
+    actorObject(id) {
+        return this.#nodes.get(id)?.object;
+    }
+
+    // Only an idle authoring base can change its empty Groups in place. All
+    // asset, behavior, reparenting, and sibling order changes require staging.
+    reconcileGroupLeaves(nodes) {
+        if (!this.#authoringNodes || this.#point) return false;
+        function index(defs, parent, result = new Map()) {
+            for (const def of defs) {
+                const {children, ...fields} = def;
+                result.set(def.id, {def, parent, fields:JSON.stringify(fields), leaf:def.type === 'Group' && !children?.length});
+                if (children) index(children, def.id, result);
+            }
+            return result;
+        }
+        const before = index(this.#authoringNodes);
+        const after = index(nodes);
+        const remove = [];
+        const add = [];
+        const retained = [];
+        for (const [id, old] of before) {
+            const next = after.get(id);
+            if (next) {
+                if (next.parent !== old.parent || next.fields !== old.fields) return false;
+                retained.push(id);
+            } else {
+                const node = this.#nodes.get(id);
+                if (!old.leaf || node.object.children.length) return false;
+                remove.push(node);
+            }
+        }
+        let cursor = 0;
+        for (const [id, next] of after) {
+            if (before.has(id)) {
+                if (retained[cursor++] !== id) return false;
+            } else {
+                if (!next.leaf || (next.parent && !before.has(next.parent))) return false;
+                add.push(next);
+            }
+        }
+        for (const node of remove) {
+            node.object.removeFromParent();
+            this.#nodes.delete(node.def.id);
+            node.dispose();
+        }
+        for (const {def, parent} of add) this.#build([def], parent ? this.actorObject(parent) : this);
+        this.#authoringNodes = structuredClone(nodes);
+        return true;
+    }
+
+    prepareFlightEdit(id, props) {
+        const node = this.#nodes.get(id);
+        if (node?.def.type !== 'Flight') throw new Error('Unknown active Flight.');
+        const target = props.target ?? 'camera';
+        if (target !== 'camera' && !this.#nodes.has(target)) throw new Error('Unknown Flight target.');
+        const path = props.keys ? new FlightPath(props) : null;
+        return () => {
+            node.props = node.def.props = props;
+            node.target = target;
+            node.path = path;
+        };
+    }
+
+    async prepareMediaSource(id, source, signal) {
+        const node = this.#nodes.get(id);
+        if (!node?.prepareSource) throw new Error('Select an audio or video clip.');
+        await node.prepareSource(source, signal);
     }
 
     get steps() {
@@ -160,6 +309,131 @@ export class World extends Group {
         return this.#point;
     }
 
+    // Original scene actions, ordered by their latest dispatch along the route.
+    // A host may retain this immutable snapshot until its identity changes.
+    transformSources(id) {
+        return this.#transformSources?.get(id) ?? NO_TRANSFORMS;
+    }
+
+    // A queued transform has no placement yet. A live flight is between its authored keys.
+    transformActivity(id) {
+        if (!this.#transformSources) return;
+        const moving = this.#flights.find(flight => flight.transform?.node === id);
+        if (moving) return {state:moving.path.loop ? 'looping' : 'moving', action:moving.transform};
+        const queued = this.#timers.find(timer => timer.action.do === 'transform' && timer.action.node === id);
+        if (queued) return {state:'pending',action:queued.action};
+    }
+
+    // Delayed actions, nested events and media completions inherit their
+    // initiating dispatch. A caller can observe one event in a running World.
+    emitTracked(id, event) {
+        const scope = Symbol('event');
+        this.#mediaScopes ??= new Map();
+        this.#inScope(scope, this.#emit, id, event);
+        return () => this.hasPendingActions(scope);
+    }
+
+    #inScope(scope, run, ...args) {
+        const previous = this.#actionScope;
+        this.#actionScope = scope;
+        try { return run.call(this, ...args); }
+        finally { this.#actionScope = previous; }
+    }
+
+    hasPendingActions(scope) {
+        const matches = work => work && (!scope || work.scope === scope);
+        if (this.#timers.some(matches) || this.#tweens.some(matches) || this.#flights.some(matches) ||
+            matches(this.#pendingOpen) || matches(this.#wantDiorama)) return true;
+        if ((!scope || this.#modeScope === scope) && this.#modes.inTransition) return true;
+        for (const [id, node] of this.#nodes) {
+            if (node.mediaPlaying && (!scope || this.#mediaScopes?.get(id) === scope)) return true;
+        }
+        return false;
+    }
+
+    // A recorded visit has an exact duration. For a link with no recorded
+    // clock, finish finite scheduled actions before moving on. Media and loops
+    // may last indefinitely and do not determine when the visitor can leave.
+    advancePassage(elapsedS) {
+        const camera = this.#ctx.camera;
+        const advance = seconds => {
+            const frames = Math.ceil(seconds * 30);
+            for (let frame = 0; frame < frames; frame++) {
+                this.update(seconds / frames, camera);
+                const pose = this.cameraPose;
+                if (pose?.hasPosition) camera.position.copy(pose.position);
+                if (pose?.hasQuaternion) camera.quaternion.copy(pose.quaternion);
+                if (pose) camera.updateMatrixWorld(true);
+            }
+        };
+        if (elapsedS !== undefined) return advance(elapsedS);
+        const seen = new Set();
+        for (;;) {
+            let seconds = 0;
+            function include(key, duration) {
+                if (duration <= 0 || seen.has(key)) return;
+                seen.add(key);
+                seconds = Math.max(seconds, duration);
+            }
+            for (const timer of this.#timers) include(timer.action, timer.atS - this.#timeS);
+            for (const tween of this.#tweens) include(tween.node, tween.durationS - tween.elapsedS);
+            for (const flight of this.#flights) {
+                if (!flight.path.loop) include(flight.node, flight.path.durationS - flight.elapsedS);
+            }
+            if (!seconds) return;
+            // Cross the boundary even when splitting a duration into frames
+            // rounds the accumulated clock just below its scheduled time.
+            advance(seconds + Number.EPSILON * Math.max(1, this.#timeS + seconds) * 32);
+        }
+    }
+
+    // Asset availability is independent of story time. During reconstruction
+    // a warm cache must perform the same proxy/full swaps as the visited route.
+    async replayPassage(elapsedS, openings, signal) {
+        const camera = this.#ctx.camera;
+        const finishOpen = async id => {
+            const pending = this.#pendingOpen;
+            if (!pending || (id !== undefined && pending.node.def.id !== id)) return;
+            const node = pending.splatNode;
+            await this.#ensureLoaded(node);
+            signal?.throwIfAborted();
+            if (node.loadError) throw node.loadError;
+            while (this.#pendingOpen === pending && !node.splats?.ready) {
+                if (node.disposed) return;
+                node.prepare(camera);
+                await new Promise(resolve => setTimeout(resolve, 16));
+                signal?.throwIfAborted();
+            }
+            if (this.#pendingOpen === pending) this.#inScope(pending.scope, this.#stepPendingOpen, camera);
+        };
+        signal?.throwIfAborted();
+        this.#holdPendingOpen = true;
+        let previous = 0;
+        try {
+            if (openings) {
+                for (const {id, at} of openings) {
+                    this.advancePassage(Math.max(0, at - previous));
+                    await finishOpen(id);
+                    previous = at;
+                }
+            } else await finishOpen();
+            this.advancePassage(elapsedS === undefined ? undefined : Math.max(0, elapsedS - previous));
+        } finally {
+            this.#holdPendingOpen = false;
+        }
+    }
+
+    suspendMedia() {
+        const paused = [];
+        for (const node of this.#nodes.values()) {
+            if (!node.mediaPlaying) continue;
+            if (node.pause) node.pause();
+            else node.stop();
+            paused.push(node);
+        }
+        return () => { for (const node of paused) if (!node.disposed) node.resume(); };
+    }
+
     get storyPointTitle() {
         return this.#nodes.get(this.#point)?.props.title ?? null;
     }
@@ -168,9 +442,10 @@ export class World extends Group {
         return this.#nodes.get(this.#point)?.props.narration ?? null;
     }
 
-    spawn() {
+    spawn(id) {
         const entries = [...this.#nodes.values()].filter((node) => node.def.type === 'EntryPoint');
-        const entry = entries.find((node) => node.props.default) ?? entries[0];
+        const entry = id === undefined ? (entries.find((node) => node.props.default) ?? entries[0]) : entries.find(node => node.def.id === id);
+        if (id !== undefined && !entry) throw new Error('Unknown arrival entry ' + id);
         if (!entry) return null;
         this.updateMatrixWorld(true);
         const euler = new Euler().setFromQuaternion(entry.object.getWorldQuaternion(new Quaternion()), 'YXZ');
@@ -183,12 +458,12 @@ export class World extends Group {
         this.#timeS += dtS;
         for (const timer of this.#timers.filter((t) => t.atS <= this.#timeS)) {
             this.#timers.splice(this.#timers.indexOf(timer), 1);
-            this.#run(timer.action);
+            this.#inScope(timer.scope, this.#run, timer.action);
         }
         for (const tween of [...this.#tweens]) this.#stepTween(tween, dtS);
         for (const flight of [...this.#flights]) this.#stepFlight(flight, dtS);
-        this.#stepPendingOpen(camera);
-        this.#stepWantDiorama();
+        if (this.#pendingOpen && !this.#holdPendingOpen) this.#inScope(this.#pendingOpen.scope, this.#stepPendingOpen, camera);
+        if (this.#wantDiorama) this.#inScope(this.#wantDiorama.scope, this.#stepWantDiorama);
         this.#stepDiorama(dtS);
         this.#stepWind(dtS);
         this.updateMatrixWorld();
@@ -327,6 +602,7 @@ export class World extends Group {
         if (this.#modes.progress === 0) this.#dioramaNode = this.#dioramaCandidate();
         const sphere = this.#dioramaNode?.boundingSphere();
         if (!sphere) return false;
+        this.#modeScope = this.#actionScope;
         const frame = this.#dioramaFrames.get(this.#dioramaNode);
         if (frame) {
             if (this.#modes.progress === 0) this.#gatherInFront(frame);
@@ -367,6 +643,7 @@ export class World extends Group {
 
     flip() {
         if (!this.canFlip) return false;
+        this.#modeScope = this.#actionScope;
         const right = new Vector3(1, 0, 0).applyQuaternion(this.#ctx.camera.getWorldQuaternion(new Quaternion())).setY(0);
         if (!this.flipped && right.lengthSq() > 1e-6) this.#modes.turnAxis.copy(right.normalize());
         this.#modes.turnTarget = this.flipped ? 0 : 1;
@@ -473,6 +750,7 @@ export class World extends Group {
     }
 
     dispose() {
+        this.#assetLease?.();
         this.#hovered = null;
         this.cameraPose = null;
         for (const node of this.#nodes.values()) node.dispose();
@@ -484,6 +762,8 @@ export class World extends Group {
 
     #build(defs, parent) {
         for (const def of defs) {
+            if (def.type === 'Flight') readCurveV1(def.props?.flightCurve);
+            if (def.type === 'StoryPoint') readCurveV1(def.props?.transitionCurve);
             const node = createNode(def, this.#ctx);
             if (this.#nodes.has(def.id)) this.#warnOnce(`Two nodes are called "${def.id}"`);
             this.#nodes.set(def.id, node);
@@ -506,7 +786,8 @@ export class World extends Group {
     }
 
     #ensureLoaded(node) {
-        node.loading ??= node.load().catch((err) => {
+        node.loading ??= node.load().then(() => { node.loadError = null; }).catch((err) => {
+            node.loadError = err;
             console.warn(`Could not load ${node.def.id}, retrying:`, err);
             setTimeout(() => (node.loading = null), LOAD_RETRY_MS);
         });
@@ -524,7 +805,7 @@ export class World extends Group {
         for (const rule of this.#rules) {
             if (rule.when.node !== id || rule.when.event !== event) continue;
             for (const action of rule.then) {
-                if (action.delayS > 0) this.#timers.push({ atS: this.#timeS + action.delayS, action });
+                if (action.delayS > 0) this.#timers.push({ scope:this.#actionScope, atS: this.#timeS + action.delayS, action });
                 else this.#run(action);
             }
         }
@@ -533,11 +814,11 @@ export class World extends Group {
     #run(action) {
         const args = action.args ?? {};
         if (action.node === 'scene') {
-            if (action.do === 'goToScene') this.#onNavigate(args.scene, args.entry);
+            if (action.do === 'goToScene') this.#onNavigate(args.scene, args.entry, args.point);
             else if (action.do === 'goToStoryPoint') this.#goToStoryPoint(args.point);
             else if (action.do === 'next') this.next();
             else if (action.do === 'back') this.back();
-            else if (action.do === 'diorama') this.#wantDiorama = { on: args.on ?? true, flipped: args.flipped ?? false, turnTo: args.turnTo ?? null, turned: false };
+            else if (action.do === 'diorama') this.#wantDiorama = { scope:this.#actionScope, on: args.on ?? true, flipped: args.flipped ?? false, turnTo: args.turnTo ?? null, turned: false };
             else if (action.do === 'face') this.#placeInFront(args.node, args.distanceM, args.heightM);
             else if (action.do === 'emit') this.#emit(args.node, args.event);
             else if (action.do === 'preload') this.#preload(args.node);
@@ -546,6 +827,9 @@ export class World extends Group {
         }
         const node = this.#nodes.get(action.node);
         if (!node) return this.#warnOnce(`No node "${action.node}"`);
+        if (this.#mediaScopes && (action.do === 'play' || action.do === 'resume') && 'mediaPlaying' in node) {
+            this.#mediaScopes.set(node.def.id, this.#actionScope);
+        }
         switch (action.do) {
             case 'show':
                 node.object.visible = true;
@@ -575,7 +859,11 @@ export class World extends Group {
                 this.#set(node, args);
                 break;
             case 'transform':
-                this.#transform(node, args);
+                if (this.#transformSources) {
+                    const previous = this.transformSources(action.node);
+                    this.#transformSources.set(action.node, Object.freeze([...previous.filter(source => source !== action), action]));
+                }
+                this.#transform(node, args, action);
                 break;
             default:
                 this.#warnOnce(`${action.do} is not supported yet`);
@@ -589,7 +877,7 @@ export class World extends Group {
         this.#ensureLoaded(node);
     }
 
-    #goToStoryPoint(id) {
+    #goToStoryPoint(id, replayTransition = false) {
         const point = this.#nodes.get(id);
         if (point?.def.type !== 'StoryPoint') return this.#warnOnce(`No story point "${id}"`);
         this.#timers = [];
@@ -616,19 +904,23 @@ export class World extends Group {
         const index = this.#sequence.indexOf(id);
         if (index >= 0) this.#current = index;
         this.#point = id;
-        this.#moveCamera(point);
+        this.#onStoryPoint?.(id, this.#timeS);
+        this.#moveCamera(point, replayTransition);
         this.#emit(id, 'enter');
     }
 
-    #moveCamera(point) {
+    #moveCamera(point, replayTransition) {
         const transition = point.props.transition ?? 'fly';
+        const progress = readCurveV1(point.def.props?.transitionCurve);
         if (transition === 'none') return;
         this.updateMatrixWorld(true);
         const camera = this.#ctx.camera;
         camera.updateMatrixWorld(true);
-        const start = { position: camera.getWorldPosition(new Vector3()), quaternion: camera.getWorldQuaternion(new Quaternion()) };
+        const replayStart = replayTransition ? this.#transitionStarts.get(point.def.id) : undefined;
+        const start = replayStart ?? { position: camera.getWorldPosition(new Vector3()), quaternion: camera.getWorldQuaternion(new Quaternion()) };
+        this.#transitionStarts.set(point.def.id, start);
         const end = { position: point.object.getWorldPosition(new Vector3()), quaternion: point.object.getWorldQuaternion(new Quaternion()) };
-        if (transition === 'fade') return this.#fly(point, new FadeCut({ end, durationS: point.props.durationS ?? 1.2 }), null);
+        if (transition === 'fade') return this.#fly(point, new FadeCut({ end, durationS: point.props.durationS ?? 1.2, progress, start: replayStart }), null);
         if (transition !== 'fly')
             return this.#fly(
                 point,
@@ -642,13 +934,13 @@ export class World extends Group {
             );
         const forward = new Vector3(0, 0, -1).applyQuaternion(end.quaternion);
         const focus = end.position.clone().addScaledVector(forward, Math.max(start.position.distanceTo(end.position), 1));
-        this.#fly(point, new CameraMove({ start, end, focus, durationS: point.props.durationS }), null);
+        this.#fly(point, new CameraMove({ start, end, focus, durationS: point.props.durationS, progress }), null);
     }
 
     #screenFade() {
         if (!this.#screen) {
             this.#screen = new ScreenFade();
-            this.#ctx.camera.add(this.#screen);
+            (this.#viewCamera ?? this.#ctx.camera).add(this.#screen);
         }
         return this.#screen;
     }
@@ -657,7 +949,7 @@ export class World extends Group {
         if (uniforms && node.uniforms) {
             this.#tweens = this.#tweens.filter((tween) => tween.node !== node);
             const from = Object.fromEntries(Object.keys(uniforms).map((key) => [key, structuredClone(node.uniforms[key] ?? uniforms[key])]));
-            const tween = { node, from, to: uniforms, durationS, elapsedS: 0 };
+            const tween = { scope:this.#actionScope, node, from, to: uniforms, durationS, elapsedS: 0 };
             this.#tweens.push(tween);
             this.#stepTween(tween, 0);
         }
@@ -673,20 +965,20 @@ export class World extends Group {
         }
         if (f < 1) return;
         this.#tweens.splice(this.#tweens.indexOf(tween), 1);
-        if (tween.durationS > 0) this.#emit(tween.node.def.id, 'ended');
+        if (tween.durationS > 0) this.#inScope(tween.scope, this.#emit, tween.node.def.id, 'ended');
     }
 
-    #transform(node, { position, quaternion, scale, durationS = 0, keys: path, easing, loop = false }) {
+    #transform(node, { position, quaternion, scale, durationS = 0, keys: path, easing, loop = false }, action) {
         const o = node.object;
         const now = { atS: 0, position: o.position.toArray(), quaternion: o.quaternion.toArray(), scale: o.scale.toArray() };
         const keys = path?.length ? [now, ...path.filter((key) => key.atS > 0).map((key) => ({ ...now, ...key }))] : [now, { atS: durationS, position: position ?? now.position, quaternion: quaternion ?? now.quaternion, scale: scale ?? now.scale }];
-        this.#fly(node, new FlightPath({ keys, easing, loop }), o);
+        this.#fly(node, new FlightPath({ keys, easing, loop }), o, action);
     }
 
-    #fly(node, path, object = node.target === 'camera' ? null : this.#nodes.get(node.target)?.object) {
+    #fly(node, path, object = node.target === 'camera' ? null : this.#nodes.get(node.target)?.object, transform) {
         if (object === undefined) return this.#warnOnce(`Flight ${node.def.id} has no target "${node.target}"`);
         this.#flights = this.#flights.filter((flight) => flight.node !== node);
-        const flight = { node, path, object, elapsedS: 0, pose: null };
+        const flight = { scope:this.#actionScope, node, path, object, transform, elapsedS: 0, pose: null };
         this.#flights.push(flight);
         this.#stepFlight(flight, 0);
     }
@@ -742,7 +1034,7 @@ export class World extends Group {
         }
         this.#ensureLoaded(splatNode);
         this.#endLoading();
-        this.#pendingOpen = { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
+        this.#pendingOpen = { scope:this.#actionScope, node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
     }
 
     #isOpen(site, splatNode) {
@@ -819,6 +1111,7 @@ export class World extends Group {
         }
         this.#endLoading();
         this.#pendingOpen = null;
+        this.#onPassageOpen?.(node.def.id, this.#timeS);
         if (proxyNode) this.#swapToFull(splatNode, proxyNode);
         for (const [other, slot] of this.#slots) {
             if (other === site) continue;
@@ -877,7 +1170,7 @@ export class World extends Group {
             site,
         );
         const flight = this.#flights.at(-1);
-        flight.open = { splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
+        flight.open = { progress: readCurveV1(node.props.flightCurve), splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
         this.#dioramaFrames.set(splatNode, { site, radiusM, wheel: wheelNode, proxy: proxyNode });
         this.#stepFlight(flight, 0);
     }
@@ -957,7 +1250,8 @@ export class World extends Group {
         if (flight.open) {
             const { splats, site, from, radiusM } = flight.open;
             const { to, scale } = this.#slotWorld(site);
-            const progress = 1 - Math.min(1, flight.elapsedS / flight.path.durationS);
+            const elapsed = Math.min(1, flight.elapsedS / flight.path.durationS);
+            const progress = 1 - (flight.open.progress ? flight.open.progress(elapsed) : elapsed);
             splats.gather = progress > 0 ? { progress, from, to, radiusM, scale, spread: this.#modes.options.spread } : null;
         }
         if (flight.world) {
@@ -974,7 +1268,7 @@ export class World extends Group {
         if (!flight.path.done(flight.elapsedS)) return;
         this.#flights.splice(this.#flights.indexOf(flight), 1);
         if (!flight.object && flight.node.returnControl !== false) this.#releaseCamera = true;
-        if (flight.path.durationS > 0) this.#emit(flight.node.def.id, 'ended');
+        if (flight.path.durationS > 0) this.#inScope(flight.scope, this.#emit, flight.node.def.id, 'ended');
     }
 
     #warnOnce(message) {

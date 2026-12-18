@@ -5,6 +5,7 @@ const MIN_PIXELS = 2;
 
 export class BoxParticles extends Sprite {
     #renderer;
+    #storage;
     #dt = uniform(0);
     #time = uniform(0);
     #size = uniform(new Vector3(10, 10, 10));
@@ -62,11 +63,15 @@ export class BoxParticles extends Sprite {
     }
 
     dispose() {
+        this.#init.dispose();
+        this.#step.dispose();
+        for (const attribute of this.#storage) attribute.dispose();
         this.material.dispose();
     }
 
     #build(count, softGrains) {
         const pos = instancedArray(count, 'vec4');
+        this.#storage = [pos.value];
         const seed = (k) => hash(float(instanceIndex).mul(11).add(k));
         const half = this.#size.mul(0.5);
         this.#init = Fn(() => {

@@ -68,7 +68,8 @@ export class FlyControls {
             },
             { passive: false, signal },
         );
-        addEventListener(
+        const keyboard = opts.keyboardTarget ?? globalThis;
+        keyboard.addEventListener(
             'keydown',
             (e) => {
                 if (e.metaKey || e.ctrlKey) return;
@@ -78,7 +79,8 @@ export class FlyControls {
             },
             { signal },
         );
-        addEventListener('keyup', (e) => this.keys.delete(e.code), { signal });
+        keyboard.addEventListener('keyup', (e) => this.keys.delete(e.code), { signal });
+        opts.keyboardTarget?.addEventListener('focusout', () => this.keys.clear(), { signal });
         addEventListener(
             'blur',
             () => {

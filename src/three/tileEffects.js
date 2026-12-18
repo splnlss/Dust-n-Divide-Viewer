@@ -43,6 +43,7 @@ const KINDS = [MeshBasicNodeMaterial, MeshStandardNodeMaterial].map((NodeMateria
     sample.dispose();
     return { NodeMaterial, keys };
 });
+const tileMaterials = new WeakSet();
 const blankOverlay = new DataTexture(new Uint8Array([255, 255, 255, 0]), 1, 1);
 blankOverlay.needsUpdate = true;
 const NOISE_PER_M = 0.35;
@@ -101,10 +102,18 @@ export class TileEffects {
         const parameters = { side: DoubleSide };
         for (const key of keys) if (original[key] !== undefined) parameters[key] = original[key];
         const material = new NodeMaterial(parameters);
-        const isRiver = /river/i.test(original.name ?? '');
         material.name = original.name;
-        Object.assign(material, (this.#graphs[`${standard}-${isRiver}`] ??= this.#graph(standard, isRiver)));
+        tileMaterials.add(material);
+        this.bindMaterial(material);
         return material;
+    }
+
+    bindMaterial(material) {
+        if (!tileMaterials.has(material)) return;
+        const standard = !material.isMeshBasicNodeMaterial;
+        const isRiver = /river/i.test(material.name ?? '');
+        Object.assign(material, (this.#graphs[standard + '-' + isRiver] ??= this.#graph(standard, isRiver)));
+        material.needsUpdate = true;
     }
 
     #graph(standard, isRiver) {

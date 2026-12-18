@@ -2,6 +2,20 @@ import { Matrix4, Quaternion, Vector3 } from 'three/webgpu';
 
 const EASINGS = { linear: (t) => t, in: (t) => t * t, smooth: (t) => t * t * (3 - 2 * t) };
 
+export const easingNames = Object.freeze(Object.keys(EASINGS));
+
+// Versioned document fields use distinct names from the original transform-path presets.
+export function readCurveV1(curve) {
+    if (curve === undefined) return undefined;
+    if (!curve || curve.version !== 1 || Object.keys(curve).length !== 2) throw new Error('Unsupported curve version or fields.');
+    switch (curve.preset) {
+        case 'linear': return EASINGS.linear;
+        case 'ease-in': return EASINGS.in;
+        case 'smooth': return EASINGS.smooth;
+        default: throw new Error('Unsupported curve preset.');
+    }
+}
+
 function fill(keys, name) {
     const values = keys.map((key) => key[name] ?? null);
     const first = values.find(Boolean);
@@ -90,7 +104,8 @@ function levelLook(direction, out = new Quaternion()) {
 }
 
 export class CameraMove {
-    constructor({ start, end, from = null, focus, world = null, durationS = null, secondsPerZoom = 1.2, minS = 3, maxS = 7 }) {
+    constructor({ start, end, from = null, focus, world = null, durationS = null, secondsPerZoom = 1.2, minS = 3, maxS = 7, progress = smootherstep }) {
+        this.progress = progress;
         this.world = world;
         const forward0 = new Vector3(0, 0, -1).applyQuaternion(start.quaternion);
         const forward1 = new Vector3(0, 0, -1).applyQuaternion(end.quaternion);
@@ -109,7 +124,7 @@ export class CameraMove {
     }
 
     sample(elapsedS, out = { position: new Vector3(), quaternion: new Quaternion(), scale: new Vector3() }) {
-        const e = smootherstep(Math.min(1, elapsedS / this.durationS));
+        const e = this.progress(Math.min(1, elapsedS / this.durationS));
         const { u, w } = this.path.at(e * this.path.S);
         const direction = this.forward0.clone().lerp(this.forward1, e);
         if (direction.lengthSq() < 1e-8) direction.copy(this.forward1);
@@ -185,7 +200,9 @@ export class FlipMove {
 }
 
 export class FadeCut {
-    constructor({ end, durationS = 1.2 }) {
+    constructor({ end, durationS = 1.2, progress, start }) {
+        this.start = start;
+        this.progress = progress;
         this.end = { position: end.position.clone(), quaternion: end.quaternion.clone() };
         this.durationS = durationS;
     }
@@ -195,14 +212,17 @@ export class FadeCut {
     }
 
     sample(elapsedS, out = { position: new Vector3(), quaternion: new Quaternion(), scale: new Vector3() }) {
-        const k = Math.min(1, elapsedS / this.durationS);
+        const elapsed = Math.min(1, elapsedS / this.durationS);
+        const k = this.progress ? this.progress(elapsed) : elapsed;
         const cut = k >= 0.5;
-        out.fade = smootherstep(cut ? (1 - k) * 2 : k * 2);
-        out.hasPosition = out.hasQuaternion = cut;
+        const fade = cut ? (1 - k) * 2 : k * 2;
+        out.fade = this.progress ? fade : smootherstep(fade);
+        const pose = cut ? this.end : this.start;
+        out.hasPosition = out.hasQuaternion = Boolean(pose);
         out.hasScale = false;
-        if (cut) {
-            out.position.copy(this.end.position);
-            out.quaternion.copy(this.end.quaternion);
+        if (pose) {
+            out.position.copy(pose.position);
+            out.quaternion.copy(pose.quaternion);
         }
         return out;
     }

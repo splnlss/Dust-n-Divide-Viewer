@@ -48,6 +48,10 @@ export class ModeSwitch {
         this.#turnShare = 0;
     }
 
+    get inTransition() {
+        return this.progress !== (this.diorama ? 1 : 0) || this.#turnShare !== this.turnTarget;
+    }
+
     get turning() {
         return this.turnTarget === 1 || this.#turnShare > 0;
     }

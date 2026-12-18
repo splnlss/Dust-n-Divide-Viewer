@@ -30,6 +30,7 @@ function bodyGeometry() {
 
 export class CrumbleBodies extends Mesh {
     #renderer;
+    #storage;
     #effects;
     #fx;
     #capture;
@@ -73,6 +74,10 @@ export class CrumbleBodies extends Mesh {
     }
 
     dispose() {
+        this.#init.dispose();
+        this.#ring.dispose();
+        this.#frame.dispose();
+        for (const attribute of this.#storage) attribute.dispose();
         this.geometry.dispose();
         this.material.dispose();
     }
@@ -83,6 +88,7 @@ export class CrumbleBodies extends Mesh {
         const crumbs = instancedArray(count * CRUMB_SLOTS, 'vec4');
         const frames = instancedArray(count * FRAME_SLOTS, 'vec4');
         const ring = instancedArray(count * RING, 'vec4');
+        this.#storage = [crumbs.value, frames.value, ring.value];
         const slot = (array, slots, i, n) => array.element(float(i).mul(slots).add(n));
         const crumb = (i, n) => slot(crumbs, CRUMB_SLOTS, i, n);
         const frame = (i, n) => slot(frames, FRAME_SLOTS, i, n);
