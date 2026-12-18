@@ -1,5 +1,12 @@
 struct SplatA { pos: vec3f, color: u32 }
 
+struct SceneKey {
+  model: mat4x4f,
+  gatherFrom: vec4f,
+  gatherTo: vec4f,
+  gatherProgress: vec4f,
+}
+
 struct Frame {
   cull: array<mat4x4f, 2>,
   camPos: vec3f,
@@ -12,12 +19,12 @@ struct Frame {
   near: f32,
   cullMargin: f32,
   minOpacity: f32,
-  gatherFrom: vec4f,
-  gatherTo: vec4f,
-  gatherProgress: vec4f,
+  scenes: array<SceneKey, 16>,
 }
 
 const INVALID = 0xffffffffu;
+const SCENE_SHIFT = 28u;
+const SPLAT_MASK = 0x0fffffffu;
 
 #if STAGE == 0
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -30,13 +37,15 @@ const INVALID = 0xffffffffu;
 fn key(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= F.numActive) { return; }
-  let a = A[activeIds[i]];
+  let id = activeIds[i];
+  let a = A[id & SPLAT_MASK];
   if (unpack4x8unorm(a.color).a < F.minOpacity) {
     keys[i] = INVALID;
     return;
   }
-  let p = gather(a.pos, F.gatherFrom, F.gatherTo, F.gatherProgress).xyz;
-  let p4 = vec4f(p, 1.0);
+  let scene = F.scenes[id >> SCENE_SHIFT];
+  let p4 = scene.model * vec4f(gather(a.pos, scene.gatherFrom, scene.gatherTo, scene.gatherProgress).xyz, 1.0);
+  let p = p4.xyz;
 
   var visible = false;
   for (var v = 0u; v < F.numViews; v++) {
@@ -58,7 +67,6 @@ fn key(@builtin(global_invocation_id) gid: vec3u) {
 
 #if STAGE == 1
 override TOP: u32 = 64u;
-override DRAW_BATCHES: u32 = 1u;
 override DRAW_BATCH: u32 = 65536u;
 
 @group(0) @binding(0) var<storage, read_write> hist: array<u32>;
@@ -94,7 +102,8 @@ fn scanTop() {
     running += v;
   }
   drawArgs[1] = running;
-  for (var k = 0u; k < DRAW_BATCHES; k++) {
+  let drawBatches = drawArgs[2];
+  for (var k = 0u; k < drawBatches; k++) {
     let o = 8u + 5u * k;
     let start = k * DRAW_BATCH;
     drawArgs[o] = (min(running, start + DRAW_BATCH) - min(running, start)) * 6u;

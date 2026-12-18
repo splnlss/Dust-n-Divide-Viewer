@@ -3,7 +3,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { TilesRenderer } from '3d-tiles-renderer';
 import { GLTFExtensionsPlugin } from '3d-tiles-renderer/plugins';
 import { TileEffects } from './tileEffects.js';
-import { CrumbleDust, siteSignature } from './CrumbleDust.js';
+import { COURSE_ARRIVED_AT, CrumbleDust, siteSignature } from './CrumbleDust.js';
 import { CrumbleBodies } from './CrumbleBodies.js';
 import { CRUMB_M } from './crumble.js';
 import { SurfaceCapture } from './surfaceCapture.js';
@@ -16,6 +16,7 @@ const DUST_FADED_AFTER_LIVES = 1.5;
 const GATHER_START = 0.35;
 const GATHER_END = 1.3;
 const MIN_FLIGHT = 0.2;
+const ELEVATION_SAMPLES_PER_TILE = 1500;
 const ALL_LANDED_AFTER_S = 1;
 const GRAVITY_MPS2 = 9.8;
 
@@ -29,6 +30,7 @@ export class Tileset extends Group {
     #errorTarget;
     #capture = new SurfaceCapture();
     #effects = new TileEffects(this.#capture);
+    #elevations = new WeakMap();
     #sphere = new Sphere();
     #crumbleS = 0;
     #lastUpdateMs = performance.now();
@@ -111,6 +113,13 @@ export class Tileset extends Group {
         effects.edgeRadius.value = fade ? fade.radius : 1e9;
         effects.edgeFeather.value = fade ? Math.max(fade.feather, 1e-3) : 1;
         if (fade) effects.edgeCenter.value.set(fade.center.x, fade.center.z);
+    }
+
+    get snow() {
+        return this.#effects.snow.value;
+    }
+    set snow(cover) {
+        this.#effects.snow.value = cover;
     }
 
     get sculpt() {
@@ -222,7 +231,7 @@ export class Tileset extends Group {
         if (!sphere) return;
         this.#effects.revealCenter.value.copy(this.revealCenter);
         this.#effects.revealRadius.value = Math.max(1e-3, this.revealCenter.distanceTo(sphere.center) + sphere.radius);
-        if (this.sculpt < 1 || this.rivers < 1 || (this.shadow && (!this.#relief || (this.shadow.progress ?? 1) < 1))) this.#measureRelief(sphere);
+        if (this.sculpt < 1 || this.rivers < 1 || this.snow > 0 || (this.shadow && (!this.#relief || (this.shadow.progress ?? 1) < 1))) this.#measureRelief(sphere);
         this.#applyShadow();
         this.#crumble(sphere, dtS);
         this.#warmUpCapture(sphere);
@@ -275,7 +284,12 @@ export class Tileset extends Group {
         const fx = this.#effects.crumble;
         this.updateMatrixWorld(true);
         fx.unit.value = this.unitFrame ? this.unitFrame.matrixWorld.getMaxScaleOnAxis() : 1;
-        fx.gravity.value = GRAVITY_MPS2 * fx.unit.value;
+        fx.gravity.value = this.dust?.course ? 0 : GRAVITY_MPS2 * fx.unit.value;
+    }
+
+    get dustLead() {
+        const share = Math.min(this.#crumbleS / (this.#gatherWindow().startS * COURSE_ARRIVED_AT), 1);
+        return share * share * (3 - 2 * share);
     }
 
     #gatherWindow() {
@@ -285,6 +299,39 @@ export class Tileset extends Group {
 
     #crumbled() {
         return this.dissolve > 0 && this.#crumbleS > this.dissolveDurationS * ALL_DUST_AT;
+    }
+
+    #measureElevation(domeShape) {
+        const effects = this.#effects;
+        const center = effects.sculptCenter.value;
+        const radius = effects.sculptRadius.value;
+        const shape = domeShape.toFixed(2);
+        const vertex = new Vector3();
+        let sum = 0;
+        let count = 0;
+        let peak = -Infinity;
+        this.#tiles.group.traverse((o) => {
+            const positions = o.isMesh && o.visible && o.geometry.attributes.position;
+            if (!positions) return;
+            let measured = this.#elevations.get(o.geometry);
+            if (measured?.shape !== shape) {
+                measured = { shape, sum: 0, count: 0, peak: -Infinity };
+                const stride = Math.max(1, Math.floor(positions.count / ELEVATION_SAMPLES_PER_TILE));
+                for (let i = 0; i < positions.count; i += stride) {
+                    const aboveDome = vertex.fromBufferAttribute(positions, i).applyMatrix4(o.matrixWorld).distanceTo(center) / radius - 1;
+                    measured.sum += aboveDome;
+                    measured.count++;
+                    measured.peak = Math.max(measured.peak, aboveDome);
+                }
+                this.#elevations.set(o.geometry, measured);
+            }
+            sum += measured.sum;
+            count += measured.count;
+            peak = Math.max(peak, measured.peak);
+        });
+        if (!count) return;
+        effects.reliefMean.value = (sum / count) * radius;
+        effects.reliefPeak.value = peak * radius;
     }
 
     #measureRelief(sphere) {
@@ -306,6 +353,8 @@ export class Tileset extends Group {
         this.#effects.sculptCenter.value.set(center.x, top - radius, center.z);
         this.#effects.sculptRadius.value = radius;
         this.#effects.sculptRim.value = rim;
+        this.#effects.reach.value = Math.max(reach, 1e-3);
+        if (this.snow > 0) this.#measureElevation(rise / reach);
         const position = this.getWorldPosition(new Vector3());
         this.#relief = { rim: rim - position.y, top: top - position.y, footprintCenter: bounds.getCenter(new Vector3()).setY(rim).sub(position) };
     }
@@ -371,7 +420,7 @@ export class Tileset extends Group {
             this.add(this.#dust);
         }
         this.#dust.lifeS = this.dust.lifeS ?? 4;
-        this.#dust.start(this.#gatherWindow());
+        this.#dust.start({ ...this.#gatherWindow(), course: this.dust.course });
     }
 
     boundingSphere(target = new Sphere()) {

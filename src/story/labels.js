@@ -57,6 +57,52 @@ export function titleTextTexture(text, font = 'serif') {
     return texture;
 }
 
+const POSTER_WIDTH_PX = 1024;
+const POSTER_SMALL_SHARE = 0.11;
+const POSTER_GAP_SHARE = 0.07;
+const POSTER_PAD_SHARE = 0.04;
+
+export function posterTextTexture(text, font = 'sans-serif') {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const lines = text.toUpperCase().split('\n');
+    const pad = POSTER_WIDTH_PX * POSTER_PAD_SHARE;
+    const widthPx = POSTER_WIDTH_PX - pad * 2;
+    const face = (px) => `${px}px "${font}", "Arial Narrow", sans-serif`;
+    const measure = (line, px, spacingPx = 0) => {
+        ctx.font = face(px);
+        ctx.letterSpacing = `${spacingPx}px`;
+        return ctx.measureText(line);
+    };
+    const rows = lines.map((line, i) => {
+        const big = i === 0 || i === lines.length - 1;
+        if (big) {
+            const px = (100 * widthPx) / measure(line, 100).width;
+            return { line, px, spacingPx: 0, heightPx: measure(line, px).actualBoundingBoxAscent };
+        }
+        const px = POSTER_WIDTH_PX * POSTER_SMALL_SHARE;
+        const spacingPx = Math.max(0, (widthPx - measure(line, px).width) / line.length);
+        return { line, px, spacingPx, heightPx: measure(line, px).actualBoundingBoxAscent };
+    });
+    const gap = POSTER_WIDTH_PX * POSTER_GAP_SHARE;
+    canvas.width = POSTER_WIDTH_PX;
+    canvas.height = Math.ceil(rows.reduce((sum, row) => sum + row.heightPx, 0) + gap * (rows.length - 1) + pad * 2);
+    ctx.fillStyle = '#f6eedd';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    let y = pad;
+    for (const row of rows) {
+        y += row.heightPx;
+        ctx.font = face(row.px);
+        ctx.letterSpacing = `${row.spacingPx}px`;
+        ctx.fillText(row.line, pad + row.spacingPx / 2, y);
+        y += gap;
+    }
+    const texture = new CanvasTexture(canvas);
+    texture.colorSpace = SRGBColorSpace;
+    return { texture, aspect: canvas.width / canvas.height };
+}
+
 export function placeholderTexture(text) {
     const lines = text.split('\n');
     const px = 64;

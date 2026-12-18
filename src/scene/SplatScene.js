@@ -41,7 +41,7 @@ export class SplatScene {
     constructor(renderer, options) {
         this.renderer = renderer;
         this.options = options;
-        this.allocator = new RangeAllocator(renderer.capacity);
+        this.allocator = renderer.createAllocator?.() ?? new RangeAllocator(renderer.capacity);
     }
     get residentSplats() {
         return this.allocator.used;

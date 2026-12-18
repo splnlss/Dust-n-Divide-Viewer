@@ -12,8 +12,8 @@ export class ModeSwitch {
     turnTarget = 0;
     turnAxis = new Vector3(1, 0, 0);
 
-    constructor({ radiusM = 0.5, distanceM = 0.9, belowEyeM = 0.65, durationS = 2, spread = 1.5, turnS = 2, cutBelowM = 2 } = {}) {
-        this.options = { radiusM, distanceM, belowEyeM, durationS, spread, turnS, cutBelowM };
+    constructor({ radiusM = 0.5, distanceM = 0.9, belowEyeM = 0.65, durationS = 2, spread = 1.5, turnS = 2, cutBelowM = 2, islandScale = 2, islandOverlapM = 0.5 } = {}) {
+        this.options = { radiusM, distanceM, belowEyeM, durationS, spread, turnS, cutBelowM, islandScale, islandOverlapM };
     }
 
     get diorama() {

@@ -1,9 +1,10 @@
-import { BufferAttribute, BufferGeometry, Color, CustomBlending, IndirectStorageBufferAttribute, Matrix4, Mesh, NodeMaterial, OneFactor, OneMinusSrcAlphaFactor, SRGBColorSpace, StorageBufferAttribute, Vector2, Vector3, Vector4, WebGPURenderer } from 'three/webgpu';
-import { cameraProjectionMatrix, modelViewMatrix, storage, uniform, varying, vec4, vertexIndex, wgslFn } from 'three/tsl';
+import { BufferAttribute, BufferGeometry, Color, CustomBlending, IndirectStorageBufferAttribute, Matrix4, Mesh, NodeMaterial, Object3D, OneFactor, OneMinusSrcAlphaFactor, SRGBColorSpace, StorageBufferAttribute, Vector2, Vector3, Vector4, WebGPURenderer } from 'three/webgpu';
+import { cameraProjectionMatrix, cameraViewMatrix, mat4 as mat4Node, storage, uint, uniform, uniformArray, varying, vec4, vertexIndex, wgslFn } from 'three/tsl';
 import { invert, mat4, transformDir, transformPoint } from '../math.js';
 import { closePly, isPlyName, openPly } from '../scene/ply.js';
 import { SplatScene } from '../scene/SplatScene.js';
-import { SplatRenderer } from '../webgpu/SplatRenderer.js';
+import { RangeAllocator } from '../scene/RangeAllocator.js';
+import { SCENE_SHIFT, SCENE_SLOTS, SplatRenderer } from '../webgpu/SplatRenderer.js';
 import { standalone } from '../platform.js';
 import { enableWebGpuHelp } from '../webgpuHelp.js';
 import { GATHER_TURN_WGSL, GATHER_WGSL } from '../webgpu/gather.js';
@@ -12,6 +13,14 @@ const RELEASE_SHARE = 0.65;
 const gatherTurnFn = wgslFn(GATHER_TURN_WGSL);
 const gatherFn = wgslFn(GATHER_WGSL, [gatherTurnFn]);
 const DUST_COLOR = [0.66, 0.56, 0.44];
+const FIRST_POOL_SPLATS = 1 << 20;
+const FIRST_POOL_DRAWN = 1 << 19;
+const POOL_GROWTH = 1.5;
+const SPLAT_MASK = 2 ** SCENE_SHIFT - 1;
+const TABLE_ROWS = 32;
+const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30 };
+const ROW_DEFAULTS = { revealIn: [0, 0, 0, 1e9], vignetteIn: [0, 0, 0, 1e9], buildUp: [0, 1, 0, 1], buildSide: [1, 0, 0, 1], scatterDown: [0, -1, 0, 1], grade: [1, 1, 1, 1], focusOutside: [1, 0, 0, 0], gatherFrom: [0, 0, 0, 1], gatherTo: [0, 0, 0, 1], gatherCut: [0, 0, 0, -1] };
+const VECTOR_ROWS = Object.keys(ROW).filter((name) => name !== 'model' && name !== 'focus');
 
 const DEFAULTS = {
     budget: standalone ? 1_000_000 : 3_000_000,
@@ -45,10 +54,10 @@ export async function createWebGPURenderer(parameters = {}) {
     return renderer;
 }
 
-const splatVertex = (maxR2, alphaCut, antialiased) =>
+const splatVertex = (maxR2, alphaCut) =>
     wgslFn(
         `
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -159,7 +168,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let cb = dot(t0, St1) * scale;
   var cc = dot(t1, St1) * scale;
   if (ca + cc < minTrace) { return culled; }
-  if (${antialiased}) {
+  if (flags.x > 0.5) {
     let detOrig = ca * cc - cb * cb;
     let detBlur = (ca + LOWPASS) * (cc + LOWPASS) - cb * cb;
     col.a *= sqrt(max(detOrig / detBlur, 0.0));
@@ -208,48 +217,388 @@ function borrowedAttribute(three, attribute, gpuBuffer) {
     return attribute;
 }
 
-export class GaussianSplats extends Mesh {
-    isGaussianSplats = true;
-    scene = null;
-    splatRenderer = null;
-    pick = null;
-    #three;
-    #storageBindings = [];
-    #options;
-    #ply = null;
-    #invModel = mat4();
-    #eyeWorld = mat4();
-    #views = [];
-    #size = new Vector2();
+const RETURNED = { destroy() {} };
+
+function returnAttribute(three, attribute) {
+    three.backend.get(attribute).buffer = RETURNED;
+    attribute.dispose();
+}
+
+function standing(object, root) {
+    let shown = true;
+    for (let o = object; o; o = o.parent) {
+        if (o === root) return shown ? 'shown' : 'hidden';
+        shown &&= o.visible;
+    }
+    return 'elsewhere';
+}
+
+const pools = new WeakMap();
+
+class SplatSlice {
+    pool;
+    capacity;
+    maxDraw;
+    pendingDecodes = [];
+    intervals = null;
+    boundsMin = [0, 0, 0];
+    boundsMax = [0, 0, 0];
+    #ranges = new Map();
+
+    constructor(pool, capacity, maxDraw) {
+        this.pool = pool;
+        this.capacity = capacity;
+        this.maxDraw = maxDraw;
+    }
+
+    createAllocator() {
+        const { pool, capacity } = this;
+        const ranges = this.#ranges;
+        return {
+            capacity,
+            used: 0,
+            alloc(size) {
+                if (this.used + size > capacity) return -1;
+                const start = pool.alloc(size);
+                if (start < 0) return -1;
+                ranges.set(start, size);
+                this.used += size;
+                return start;
+            },
+            release(start, size) {
+                ranges.delete(start);
+                pool.allocator.release(start, size);
+                this.used -= size;
+            },
+        };
+    }
+
+    queueDecode(src, base) {
+        this.pendingDecodes.push({ src, base });
+    }
+
+    setIntervals(data, count, total) {
+        this.intervals = { data, count, total: Math.min(total, this.maxDraw) };
+        this.pool.composed = null;
+    }
+
+    uploadPly(floats, base, count, batchSplats) {
+        return this.pool.renderer.uploadPly(floats, base, count, batchSplats);
+    }
+
+    finishPly() {
+        this.pool.renderer.finishPly();
+    }
+
+    release() {
+        for (const [start, size] of this.#ranges) this.pool.allocator.release(start, size);
+        this.#ranges.clear();
+        this.intervals = null;
+        this.pool.composed = null;
+    }
+}
+
+class SplatPool {
+    three;
+    renderer;
+    ready;
+    allocator;
+    members = new Set();
+    meshes = new Map();
+    table = Array.from({ length: SCENE_SLOTS * TABLE_ROWS }, () => new Vector4());
+    splatA = null;
+    generation = 0;
+    composed = null;
+    inFrame = false;
+    #minPixel;
+    #tableNode = uniformArray(this.table, 'vec4');
     #viewport = uniform(new Vector2(1, 1));
     #params = uniform(new Vector3(0.05, 0.04, 1024));
-    #revealIn = uniform(new Vector4(0, 0, 0, 1e9));
-    #vignetteIn = uniform(new Vector4(0, 0, 0, 1e9));
-    #soft = uniform(new Vector4(0, 0, 0, 0));
-    #build = uniform(new Vector4());
-    #buildUp = uniform(new Vector4(0, 1, 0, 1));
-    #buildSide = uniform(new Vector4(1, 0, 0, 1));
-    #buildTimes = uniform(new Vector4());
-    #scatter = uniform(new Vector4());
-    #scatterDrift = uniform(new Vector4());
-    #scatterDown = uniform(new Vector4(0, -1, 0, 1));
-    #scatterShape = uniform(new Vector4());
-    #grade = uniform(new Vector4(1, 1, 1, 1));
-    #focus = uniform(new Matrix4());
-    #focusLook = uniform(new Vector4());
-    #focusDust = uniform(new Vector4());
-    #focusWind = uniform(new Vector4());
-    #focusOutside = uniform(new Vector4(1, 0, 0, 0));
+    #size = new Vector2();
+    #geometry = null;
+    #material = null;
+    #borrowed = [];
+    #wanted = { capacity: 0, maxDraw: 0 };
+    #intervalData = new Uint32Array(2048);
+    #hitTests = [];
+    #views = [];
+    #eyeWorld = mat4();
+    #lastFrame = -1;
+    #crowded = false;
+    #destroyed = false;
+
+    static join(three, options, member) {
+        let pool = pools.get(three);
+        if (!pool) pools.set(three, (pool = new SplatPool(three, options)));
+        pool.members.add(member);
+        return pool;
+    }
+
+    constructor(three, o) {
+        this.three = three;
+        this.#minPixel = o.minPixel;
+        this.renderer = new SplatRenderer(three.backend.device, { capacity: FIRST_POOL_SPLATS, maxDraw: FIRST_POOL_DRAWN, sortBits: o.sortBits, tieBreak: o.tieBreak, f16: o.f16, maxSigma: o.maxSigma, minOpacity: o.minOpacity, sortSkip: o.sortSkip });
+        this.allocator = new RangeAllocator(this.renderer.capacity);
+        this.ready = this.renderer.init([], false).then(() => this.#build());
+    }
+
+    leave(member) {
+        this.members.delete(member);
+        this.composed = null;
+        if (this.members.size > 0) return;
+        this.#destroyed = true;
+        pools.delete(this.three);
+        for (const mesh of this.meshes.values()) mesh.removeFromParent();
+        this.meshes.clear();
+        for (const pending of this.#hitTests.splice(0)) pending.resolve(null);
+        this.#dispose(this.#geometry, this.#material, this.#borrowed);
+        this.renderer.destroy();
+    }
+
+    alloc(size) {
+        const start = this.allocator.alloc(size);
+        if (start >= 0) return start;
+        this.#wanted.capacity = Math.max(this.#wanted.capacity, this.renderer.capacity + size);
+        if (this.inFrame) return -1;
+        this.#grow();
+        return this.allocator.alloc(size);
+    }
+
+    #grow() {
+        const r = this.renderer;
+        const wanted = this.#wanted;
+        this.#wanted = { capacity: 0, maxDraw: 0 };
+        const fit = (want, has, limit) => (want > has ? Math.min(limit, Math.max(want, Math.ceil(has * POOL_GROWTH))) : has);
+        const capacity = fit(wanted.capacity, r.capacity, SplatRenderer.maxCapacity(r.device));
+        const maxDraw = fit(wanted.maxDraw, r.maxDraw, r.drawLimit);
+        if (capacity === r.capacity && maxDraw === r.maxDraw) return;
+        r.resize(capacity, maxDraw);
+        this.allocator.grow(r.capacity);
+        this.composed = null;
+        this.generation++;
+        this.#build();
+    }
+
+    #dispose(geometry, material, borrowed) {
+        for (const attribute of borrowed) returnAttribute(this.three, attribute);
+        geometry?.dispose();
+        material?.dispose();
+    }
+
+    #build() {
+        if (this.#destroyed) return;
+        const three = this.three;
+        const renderer = this.renderer;
+        const stale = [this.#geometry, this.#material, this.#borrowed];
+        const order = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 1), renderer.order), 'uint', renderer.maxDraw).toReadOnly();
+        const splatA = (this.splatA = storage(borrowedAttribute(three, new StorageBufferAttribute(new Float32Array(4), 4), renderer.splatA), 'vec4', renderer.capacity).toReadOnly());
+        const splatB = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 4), renderer.splatB), 'uvec4', renderer.capacity).toReadOnly();
+        const geometry = new BufferGeometry();
+        const index = borrowedAttribute(three, new BufferAttribute(new Uint32Array(6), 1), renderer.indexBuffer);
+        geometry.setIndex(index);
+        geometry.setAttribute('position', new BufferAttribute(new Float32Array(3), 3));
+        const indirect = borrowedAttribute(three, new IndirectStorageBufferAttribute(new Uint32Array(8), 1), renderer.drawArgs);
+        geometry.setIndirect(
+            indirect,
+            Array.from({ length: renderer.drawBatches }, (_, k) => 32 + 20 * k),
+        );
+        const maxR2 = renderer.maxSigma * renderer.maxSigma;
+        const tagged = order.element(vertexIndex.shiftRight(2));
+        const id = tagged.bitAnd(uint(SPLAT_MASK));
+        const firstRow = tagged.shiftRight(uint(SCENE_SHIFT)).mul(uint(TABLE_ROWS));
+        const row = (name, column = 0) => this.#tableNode.element(firstRow.add(uint(ROW[name] + column)));
+        const matrix = (name) => mat4Node(row(name, 0), row(name, 1), row(name, 2), row(name, 3));
+        const packed = splatVertex(
+            maxR2,
+            renderer.alphaCut,
+        )({
+            a: splatA.element(id),
+            b: splatB.element(id),
+            vidx: vertexIndex,
+            modelView: cameraViewMatrix.mul(matrix('model')),
+            proj: cameraProjectionMatrix,
+            viewport: this.#viewport,
+            params: vec4(this.#params, 0),
+            focus: matrix('focus'),
+            ...Object.fromEntries(VECTOR_ROWS.map((name) => [name, row(name)])),
+        });
+        const material = new NodeMaterial();
+        material.vertexNode = packed.element(0);
+        material.fragmentNode = splatFragment(maxR2, renderer.alphaCut)({ q: varying(packed.element(1).xy), color: varying(packed.element(2)) });
+        material.transparent = true;
+        material.fog = false;
+        material.depthWrite = false;
+        material.depthTest = true;
+        material.blending = CustomBlending;
+        material.blendSrc = OneFactor;
+        material.blendDst = OneMinusSrcAlphaFactor;
+        material.blendSrcAlpha = OneFactor;
+        material.blendDstAlpha = OneMinusSrcAlphaFactor;
+        this.#geometry = geometry;
+        this.#material = material;
+        this.#borrowed = [order.value, splatA.value, splatB.value, indirect, index];
+        for (const mesh of this.meshes.values()) {
+            mesh.geometry = geometry;
+            mesh.material = material;
+        }
+        this.#dispose(...stale);
+    }
+
+    attend(member) {
+        if (this.#destroyed || !this.#geometry) return;
+        if (!this.inFrame) this.#grow();
+        let root = member;
+        while (root.parent) root = root.parent;
+        if (!root.isScene || this.meshes.has(root)) return;
+        const mesh = new Mesh(this.#geometry, this.#material);
+        mesh.name = 'Gaussian splats';
+        mesh.frustumCulled = false;
+        mesh.onBeforeRender = (three, scene, camera) => this.#frame(mesh, camera);
+        this.meshes.set(root, mesh);
+        root.add(mesh);
+    }
+
+    #viewpoint(camera) {
+        const three = this.three;
+        const cameras = three.xr.isPresenting ? three.xr.getCamera().cameras : [camera];
+        const views = this.#views;
+        views.length = cameras.length;
+        const eye = [0, 0, 0];
+        for (let i = 0; i < cameras.length; i++) {
+            const c = cameras[i];
+            const v = (views[i] ??= { viewport: [0, 0, 1, 1] });
+            v.view = c.matrixWorldInverse.elements;
+            v.proj = c.projectionMatrix.elements;
+            invert(this.#eyeWorld, v.view);
+            for (let axis = 0; axis < 3; axis++) eye[axis] += this.#eyeWorld[12 + axis] / cameras.length;
+        }
+        const view = views[0].view;
+        return { views, eye, forward: [-view[2], -view[6], -view[10]], near: three.xr.isPresenting ? three.xr.getCamera().near : camera.near, size: three.xr.isPresenting ? this.#size.set(cameras[0].viewport.z, cameras[0].viewport.w) : three.getDrawingBufferSize(this.#size) };
+    }
+
+    #takeDecodes() {
+        for (const member of this.members) {
+            const decodes = member.slice?.pendingDecodes;
+            if (decodes?.length) this.renderer.pendingDecodes.push(...decodes.splice(0));
+        }
+    }
+
+    prepare(member, camera) {
+        const { eye, forward } = this.#viewpoint(camera);
+        member.updateWorldMatrix(true, false);
+        member.advance(eye, forward, performance.now());
+        this.#takeDecodes();
+        if (this.renderer.pendingDecodes.length === 0) return;
+        const encoder = this.renderer.device.createCommandEncoder();
+        this.renderer.encodeDecodes(encoder);
+        this.renderer.device.queue.submit([encoder.finish()]);
+    }
+
+    hitTest(member, ray) {
+        return new Promise((resolve) => this.#hitTests.push({ member, ray, resolve }));
+    }
+
+    #frame(mesh, camera) {
+        const three = this.three;
+        const renderer = this.renderer;
+        const frame = three.info.calls;
+        if (frame === this.#lastFrame) return;
+        this.#lastFrame = frame;
+        const root = mesh.parent;
+        const shown = [];
+        let present = 0;
+        for (const member of this.members) {
+            const state = standing(member, root);
+            if (state !== 'elsewhere') present++;
+            if (state === 'shown' && member.scene) shown.push(member);
+        }
+        if (present === 0) {
+            this.meshes.delete(root);
+            mesh.removeFromParent();
+        }
+        if (shown.length > SCENE_SLOTS) {
+            if (!this.#crowded) console.warn(`Only ${SCENE_SLOTS} of ${shown.length} visible splat scenes are drawn`);
+            this.#crowded = true;
+            shown.length = SCENE_SLOTS;
+        }
+        const { views, eye, forward, near, size } = this.#viewpoint(camera);
+        const now = performance.now();
+        const scenes = [];
+        let pick = null;
+        let farthest = null;
+        let farthestM = -1;
+        this.inFrame = true;
+        for (const [slot, member] of shown.entries()) {
+            scenes.push(member.advance(eye, forward, now));
+            for (let k = 0; k < TABLE_ROWS; k++) this.table[slot * TABLE_ROWS + k].copy(member.effectRows[k]);
+            if (!pick && member.pick?.active) {
+                pick = member.pick;
+                pick.scene = slot;
+            }
+            const m = member.matrixWorld.elements;
+            const awayM = Math.hypot(m[12] - eye[0], m[13] - eye[1], m[14] - eye[2]);
+            if (awayM > farthestM) {
+                farthestM = awayM;
+                farthest = m;
+            }
+        }
+        this.inFrame = false;
+        if (farthest) mesh.position.set(farthest[12], farthest[13], farthest[14]);
+        if (!this.composed || this.composed.length !== shown.length || shown.some((member, i) => this.composed[i] !== member)) this.#compose(shown);
+        this.#takeDecodes();
+        if (!pick && !renderer.pickPending && renderer.pickRequests.length === 0 && this.#hitTests.length > 0) {
+            const { member, ray, resolve } = this.#hitTests.shift();
+            const scene = shown.indexOf(member);
+            if (scene < 0) resolve(null);
+            else renderer.pickRequests.push({ ...ray, scene, resolve });
+        }
+        this.#viewport.value.copy(size);
+        this.#params.value.set(near, this.#minPixel ** 2, Math.min(1024, size.x, size.y));
+        renderer.render({ views, scenes, near, pick, computeOnly: true });
+    }
+
+    #compose(shown) {
+        let count = 0;
+        for (const member of shown) count += member.slice.intervals?.count ?? 0;
+        if (this.#intervalData.length < count * 2) this.#intervalData = new Uint32Array(count * 4);
+        const data = this.#intervalData;
+        let n = 0;
+        let total = 0;
+        for (const [slot, member] of shown.entries()) {
+            const iv = member.slice.intervals;
+            if (!iv) continue;
+            const tag = slot * 2 ** SCENE_SHIFT;
+            for (let j = 0; j < iv.count && iv.data[j * 2] < iv.total; j++) {
+                data[n * 2] = total + iv.data[j * 2];
+                data[n * 2 + 1] = iv.data[j * 2 + 1] + tag;
+                n++;
+            }
+            total += iv.total;
+        }
+        if (total > this.renderer.maxDraw) this.#wanted.maxDraw = Math.max(this.#wanted.maxDraw, total);
+        this.renderer.setIntervals(data, n, total);
+        this.composed = shown.slice();
+    }
+}
+
+
+export class GaussianSplats extends Object3D {
+    isGaussianSplats = true;
+    scene = null;
+    slice = null;
+    pick = null;
+    effectRows = Array.from({ length: TABLE_ROWS }, () => new Vector4());
+    #three;
+    #pool = null;
+    #options;
+    #ply = null;
+    #disposed = false;
+    #invModel = mat4();
+    #focusMatrix = new Matrix4();
     #dustColor = new Color();
-    #fogColor = uniform(new Vector4());
-    #fogRange = uniform(new Vector4());
     #fogLinear = new Color();
-    #gatherFrom = uniform(new Vector4(0, 0, 0, 1));
-    #gatherTo = uniform(new Vector4(0, 0, 0, 1));
-    #gatherProgress = uniform(new Vector4());
-    #gatherCut = uniform(new Vector4(0, 0, 0, -1));
     #gatherFrame = new Float32Array(12);
-    #splatA = null;
+    #keyed = { model: null, gather: null, boundsMin: null, boundsMax: null };
     reveal = null;
     vignette = null;
     nearFade = null;
@@ -257,20 +606,28 @@ export class GaussianSplats extends Mesh {
     disperse = null;
     grade = null;
     glow = 1;
+    dim = 1;
     focus = null;
     fog = null;
     gather = null;
-    #lastFrame = -1;
 
     constructor(renderer, options = {}) {
-        super(new BufferGeometry(), new NodeMaterial());
+        super();
         if (!renderer.backend?.isWebGPUBackend) throw new Error('GaussianSplats needs a WebGPURenderer running on WebGPU; create it with createWebGPURenderer().');
         if (renderer.logarithmicDepthBuffer) throw new Error('GaussianSplats does not support logarithmicDepthBuffer.');
         this.#three = renderer;
         this.#options = { ...DEFAULTS, ...options };
+        for (const [name, values] of Object.entries(ROW_DEFAULTS)) this.#row(name).fromArray(values);
         this.rotation.set(0, 0, Math.PI);
-        this.frustumCulled = false;
         this.visible = false;
+    }
+
+    #row(name) {
+        return this.effectRows[ROW[name]];
+    }
+
+    get splatRenderer() {
+        return this.#pool?.renderer ?? null;
     }
 
     get budget() {
@@ -291,154 +648,64 @@ export class GaussianSplats extends Mesh {
 
     async load(source) {
         const o = this.#options;
-        const three = this.#three;
         const isPly = isPlyName(source instanceof Blob ? source.name : source);
         if (isPly) this.#ply = await openPly(source);
-        const renderer = new SplatRenderer(three.backend.device, {
-            capacity: Math.max(o.capacity, this.#ply?.count ?? 0),
-            maxDraw: Math.max(this.#ply?.count ?? 0, Math.ceil(Math.max(o.budget, o.maxBudget ?? 0) * 1.5)),
-            sortBits: o.sortBits,
-            tieBreak: o.tieBreak,
-            f16: o.f16,
-            maxSigma: o.maxSigma,
-            minOpacity: o.minOpacity,
-            sortSkip: o.sortSkip,
-        });
-        await renderer.init([], false);
+        if (this.#disposed) return this;
+        const pool = (this.#pool = SplatPool.join(this.#three, o, this));
+        await pool.ready;
+        if (this.#disposed) return this;
+        const plyCount = this.#ply?.count ?? 0;
+        const slice = (this.slice = new SplatSlice(pool, Math.max(o.capacity, plyCount), Math.max(plyCount, Math.ceil(Math.max(o.budget, o.maxBudget ?? 0) * 1.5))));
         const sceneOptions = { budget: o.budget, lodBase: o.lodBase, lodMult: o.lodMult, gazePenalty: o.gazePenalty, finestLod: o.finestLod };
-        this.scene = this.#ply ? await SplatScene.loadPly(this.#ply, renderer, sceneOptions, o.onProgress) : await SplatScene.load(source, renderer, sceneOptions);
-        this.splatRenderer = renderer;
-        this.#buildMesh(renderer);
+        const scene = this.#ply ? await SplatScene.loadPly(this.#ply, slice, sceneOptions, o.onProgress) : await SplatScene.load(source, slice, sceneOptions);
+        if (this.#disposed) {
+            slice.release();
+            return this;
+        }
+        this.scene = scene;
         this.visible = true;
         return this;
     }
 
-    #buildMesh(renderer) {
-        const three = this.#three;
-        const order = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 1), renderer.order), 'uint', renderer.maxDraw).toReadOnly();
-        const splatA = (this.#splatA = storage(borrowedAttribute(three, new StorageBufferAttribute(new Float32Array(4), 4), renderer.splatA), 'vec4', renderer.capacity).toReadOnly());
-        const splatB = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 4), renderer.splatB), 'uvec4', renderer.capacity).toReadOnly();
-        const geometry = new BufferGeometry();
-        geometry.setIndex(borrowedAttribute(three, new BufferAttribute(new Uint32Array(6), 1), renderer.indexBuffer));
-        geometry.setAttribute('position', new BufferAttribute(new Float32Array(3), 3));
-        const indirect = borrowedAttribute(three, new IndirectStorageBufferAttribute(new Uint32Array(8), 1), renderer.drawArgs);
-        this.#storageBindings = [order.value, splatA.value, splatB.value, indirect];
-        geometry.setIndirect(
-            indirect,
-            Array.from({ length: renderer.drawBatches }, (_, k) => 32 + 20 * k),
-        );
-        const maxR2 = renderer.maxSigma * renderer.maxSigma;
-        const id = order.element(vertexIndex.shiftRight(2));
-        const packed = splatVertex(
-            maxR2,
-            renderer.alphaCut,
-            this.scene.antialiased,
-        )({
-            a: splatA.element(id),
-            b: splatB.element(id),
-            vidx: vertexIndex,
-            modelView: modelViewMatrix,
-            proj: cameraProjectionMatrix,
-            viewport: this.#viewport,
-            params: vec4(this.#params, 0),
-            revealIn: this.#revealIn,
-            vignetteIn: this.#vignetteIn,
-            soft: this.#soft,
-            build: this.#build,
-            buildUp: this.#buildUp,
-            buildSide: this.#buildSide,
-            buildTimes: this.#buildTimes,
-            scatter: this.#scatter,
-            scatterDrift: this.#scatterDrift,
-            scatterDown: this.#scatterDown,
-            scatterShape: this.#scatterShape,
-            grade: this.#grade,
-            focus: this.#focus,
-            focusLook: this.#focusLook,
-            focusDust: this.#focusDust,
-            focusWind: this.#focusWind,
-            focusOutside: this.#focusOutside,
-            fogColor: this.#fogColor,
-            fogRange: this.#fogRange,
-            gatherFrom: this.#gatherFrom,
-            gatherTo: this.#gatherTo,
-            gatherProgress: this.#gatherProgress,
-            gatherCut: this.#gatherCut,
-        });
-        const material = new NodeMaterial();
-        material.vertexNode = packed.element(0);
-        material.fragmentNode = splatFragment(maxR2, renderer.alphaCut)({ q: varying(packed.element(1).xy), color: varying(packed.element(2)) });
-        material.transparent = true;
-        material.fog = false;
-        material.depthWrite = false;
-        material.depthTest = true;
-        material.blending = CustomBlending;
-        material.blendSrc = OneFactor;
-        material.blendDst = OneMinusSrcAlphaFactor;
-        material.blendSrcAlpha = OneFactor;
-        material.blendDstAlpha = OneMinusSrcAlphaFactor;
-        this.geometry.dispose();
-        this.geometry = geometry;
-        this.material.dispose();
-        this.material = material;
+    updateMatrixWorld(force) {
+        super.updateMatrixWorld(force);
+        this.#pool?.attend(this);
     }
 
     get ready() {
-        return !!this.scene?.pinnedLoaded && this.splatRenderer.pendingDecodes.length === 0;
+        return !!this.scene?.pinnedLoaded && this.slice.pendingDecodes.length === 0;
     }
 
     prepare(camera) {
-        if (this.scene && !this.ready) this.onBeforeRender(this.#three, null, camera);
+        if (this.scene && !this.ready) this.#pool.prepare(this, camera);
     }
 
     get gatherSource() {
-        return this.ready ? { splatA: this.#splatA, ranges: this.scene.pinnedRanges, matrixWorld: this.matrixWorld } : null;
+        return this.ready ? { splatA: this.#pool.splatA, generation: this.#pool.generation, ranges: this.scene.pinnedRanges, matrixWorld: this.matrixWorld } : null;
     }
 
-    onBeforeRender(three, scene, camera) {
-        const renderer = this.splatRenderer;
-        if (!renderer) return;
-        const frame = three.info.calls;
-        if (frame === this.#lastFrame) return;
-        this.#lastFrame = frame;
-        const cameras = three.xr.isPresenting ? three.xr.getCamera().cameras : [camera];
-        const views = this.#views;
-        views.length = cameras.length;
-        for (let i = 0; i < cameras.length; i++) {
-            const c = cameras[i];
-            const v = (views[i] ??= { viewport: [0, 0, 1, 1] });
-            v.view = c.matrixWorldInverse.elements;
-            v.proj = c.projectionMatrix.elements;
-        }
-        if (three.xr.isPresenting) this.#size.set(cameras[0].viewport.z, cameras[0].viewport.w);
-        else three.getDrawingBufferSize(this.#size);
-        this.#viewport.value.copy(this.#size);
-        const near = three.xr.isPresenting ? three.xr.getCamera().near : camera.near;
-        this.#params.value.set(near, this.#options.minPixel ** 2, Math.min(1024, this.#size.x, this.#size.y));
-        this.updateWorldMatrix(true, false);
+    advance(eyeWorld, forwardWorld, now) {
         const model = this.matrixWorld.elements;
         invert(this.#invModel, model);
-        let x = 0,
-            y = 0,
-            z = 0;
-        for (const v of views) {
-            invert(this.#eyeWorld, v.view);
-            x += this.#eyeWorld[12] / views.length;
-            y += this.#eyeWorld[13] / views.length;
-            z += this.#eyeWorld[14] / views.length;
-        }
         this.#updateEffects();
-        const view = views[0].view;
-        this.scene.update(this.#lodEye(transformPoint(this.#invModel, [x, y, z])), transformDir(this.#invModel, [-view[2], -view[6], -view[10]]), performance.now());
-        renderer.render({ views, model, near, antialiased: this.scene.antialiased, minTrace: this.#options.minPixel ** 2, pick: this.pick, computeOnly: true, gather: this.gather ? this.#gatherFrame : null });
+        this.scene.update(this.#lodEye(transformPoint(this.#invModel, eyeWorld)), transformDir(this.#invModel, forwardWorld), now);
+        const keyed = this.#keyed;
+        keyed.model = model;
+        keyed.gather = this.gather ? this.#gatherFrame : null;
+        keyed.boundsMin = this.scene.boundsMin;
+        keyed.boundsMax = this.scene.boundsMax;
+        return keyed;
     }
 
     #updateEffects() {
         const invModel = this.#invModel;
         const worldScale = this.matrixWorld.getMaxScaleOnAxis();
-        const reveal = this.#revealIn.value;
-        const vignette = this.#vignetteIn.value;
-        const soft = this.#soft.value;
+        const model = this.matrixWorld.elements;
+        for (let column = 0; column < 4; column++) this.effectRows[ROW.model + column].fromArray(model, column * 4);
+        this.#row('flags').x = this.scene.antialiased ? 1 : 0;
+        const reveal = this.#row('revealIn');
+        const vignette = this.#row('vignetteIn');
+        const soft = this.#row('soft');
         if (this.reveal) {
             const c = transformPoint(invModel, this.reveal.center.toArray());
             const { boundsMin: lo, boundsMax: hi } = this.scene;
@@ -451,51 +718,52 @@ export class GaussianSplats extends Mesh {
             soft.x = 0;
         }
         const m = this.materialize;
-        this.#buildTimes.value.z = m ? 1 : 0;
+        this.#row('buildTimes').z = m ? 1 : 0;
         if (m) {
             const c = transformPoint(invModel, m.origin.toArray());
             const up = transformDir(invModel, [0, 1, 0]);
             const side = transformDir(invModel, m.toward?.toArray() ?? [1, 0, 0]);
             const upLength = Math.hypot(...up);
             const sideLength = Math.hypot(...side);
-            this.#build.value.set(c[0], c[1], c[2], m.timeS);
-            this.#buildUp.value.set(up[0] / upLength, up[1] / upLength, up[2] / upLength, m.height / worldScale);
-            this.#buildSide.value.set(side[0] / sideLength, side[1] / sideLength, side[2] / sideLength, m.radius / worldScale);
-            this.#buildTimes.value.set(m.startS, m.endS, 1, 0);
+            this.#row('build').set(c[0], c[1], c[2], m.timeS);
+            this.#row('buildUp').set(up[0] / upLength, up[1] / upLength, up[2] / upLength, m.height / worldScale);
+            this.#row('buildSide').set(side[0] / sideLength, side[1] / sideLength, side[2] / sideLength, m.radius / worldScale);
+            this.#row('buildTimes').set(m.startS, m.endS, 1, 0);
         }
         const sc = this.disperse;
-        this.#scatterShape.value.y = sc ? sc.durationS * RELEASE_SHARE : 0;
+        this.#row('scatterShape').y = sc ? sc.durationS * RELEASE_SHARE : 0;
         if (sc) {
             const c = transformPoint(invModel, sc.origin.toArray());
             const drift = transformDir(invModel, (sc.wind ?? new Vector3()).toArray());
             const down = transformDir(invModel, [0, -1, 0]);
             const downLength = Math.hypot(...down);
-            this.#scatter.value.set(c[0], c[1], c[2], sc.progress * sc.durationS);
-            this.#scatterDrift.value.set(drift[0], drift[1], drift[2], (sc.gravity ?? 0) / worldScale);
-            this.#scatterDown.value.set(down[0] / downLength, down[1] / downLength, down[2] / downLength, sc.durationS * (1 - RELEASE_SHARE));
-            this.#scatterShape.value.set(0, sc.durationS * RELEASE_SHARE, sc.radius / worldScale, sc.mode === 'wind' ? 1 : 0);
+            this.#row('scatter').set(c[0], c[1], c[2], sc.progress * sc.durationS);
+            this.#row('scatterDrift').set(drift[0], drift[1], drift[2], (sc.gravity ?? 0) / worldScale);
+            this.#row('scatterDown').set(down[0] / downLength, down[1] / downLength, down[2] / downLength, sc.durationS * (1 - RELEASE_SHARE));
+            this.#row('scatterShape').set(0, sc.durationS * RELEASE_SHARE, sc.radius / worldScale, sc.mode === 'wind' ? 1 : 0);
         }
         const f = this.focus;
-        this.#focusDust.value.w = f ? (f.amount ?? 1) : 0;
+        this.#row('focusDust').w = f ? (f.amount ?? 1) : 0;
         if (f) {
             const dust = this.#dustColor.setRGB(...(f.dustColor ?? DUST_COLOR), SRGBColorSpace);
-            this.#focus.value.copy(f.matrix).invert().multiply(this.matrixWorld);
-            this.#focusLook.value.set(f.feather ?? 0.15, f.outsideOpacity ?? 0.1, f.driftShare ?? 0.08, f.driftOpacity ?? 0.5);
-            this.#focusDust.value.set(dust.r, dust.g, dust.b, f.amount ?? 1);
+            const focus = this.#focusMatrix.copy(f.matrix).invert().multiply(this.matrixWorld).elements;
+            for (let column = 0; column < 4; column++) this.effectRows[ROW.focus + column].fromArray(focus, column * 4);
+            this.#row('focusLook').set(f.feather ?? 0.15, f.outsideOpacity ?? 0.1, f.driftShare ?? 0.08, f.driftOpacity ?? 0.5);
+            this.#row('focusDust').set(dust.r, dust.g, dust.b, f.amount ?? 1);
             const wind = transformDir(invModel, f.windMps ?? [0, 0, 0]);
-            this.#focusWind.value.set(wind[0], wind[1], wind[2], performance.now() / 1000);
-            this.#focusOutside.value.set(f.outsideDust ?? 1, f.everywhere ?? 0, 0, 0);
+            this.#row('focusWind').set(wind[0], wind[1], wind[2], performance.now() / 1000);
+            this.#row('focusOutside').set(f.outsideDust ?? 1, f.everywhere ?? 0, 0, 0);
         }
         this.#updateGather(invModel, worldScale);
         const fog = this.fog;
-        this.#fogColor.value.w = fog ? 1 : 0;
+        this.#row('fogColor').w = fog ? 1 : 0;
         if (fog) {
             const color = this.#fogLinear.setRGB(...fog.color, SRGBColorSpace);
-            this.#fogColor.value.set(color.r, color.g, color.b, 1);
-            this.#fogRange.value.set(fog.nearM / worldScale, fog.farM / worldScale, 0, 0);
+            this.#row('fogColor').set(color.r, color.g, color.b, 1);
+            this.#row('fogRange').set(fog.nearM / worldScale, fog.farM / worldScale, 0, 0);
         }
         const g = this.grade;
-        this.#grade.value.set(g?.tint?.[0] ?? 1, g?.tint?.[1] ?? 1, g?.tint?.[2] ?? 1, (g?.exposure ?? 1) * this.glow);
+        this.#row('grade').set(g?.tint?.[0] ?? 1, g?.tint?.[1] ?? 1, g?.tint?.[2] ?? 1, (g?.exposure ?? 1) * this.glow * this.dim);
         if (this.vignette) {
             const c = transformPoint(invModel, this.vignette.center.toArray());
             vignette.set(c[0], c[1], c[2], this.vignette.radius / worldScale);
@@ -510,56 +778,58 @@ export class GaussianSplats extends Mesh {
 
     #updateGather(invModel, worldScale) {
         const g = this.gather;
-        this.#gatherProgress.value.set(g ? g.progress : 0, g?.spread ?? 1.5, 0, 0);
+        const progress = this.#row('gatherProgress');
+        const gatherFrom = this.#row('gatherFrom');
+        const gatherTo = this.#row('gatherTo');
+        const gatherCut = this.#row('gatherCut');
+        progress.set(g ? g.progress : 0, g?.spread ?? 1.5, 0, 0);
         if (!g) return;
         if (g.turnRad) {
             const axis = transformDir(invModel, g.turnAxis.toArray());
-            this.#gatherProgress.value.z = g.turnRad;
-            this.#gatherProgress.value.w = Math.atan2(axis[2], axis[0]);
+            progress.z = g.turnRad;
+            progress.w = Math.atan2(axis[2], axis[0]);
         }
         const from = transformPoint(invModel, g.from.toArray());
         const to = transformPoint(invModel, g.to.toArray());
-        this.#gatherFrom.value.set(from[0], from[1], from[2], g.radiusM / worldScale);
-        this.#gatherTo.value.set(to[0], to[1], to[2], g.scale);
+        gatherFrom.set(from[0], from[1], from[2], g.radiusM / worldScale);
+        gatherTo.set(to[0], to[1], to[2], g.scale);
         if (g.cut) {
             const point = transformPoint(invModel, g.cut.point.toArray());
             const [nx, ny, nz] = transformDir(invModel, g.cut.normal.toArray());
             const length = Math.hypot(nx, ny, nz);
-            this.#gatherCut.value.set(nx / length, ny / length, nz / length, (nx * point[0] + ny * point[1] + nz * point[2]) / length);
-        } else this.#gatherCut.value.set(0, 0, 0, -1);
-        this.#gatherFrame.set([...this.#gatherFrom.value.toArray(), ...this.#gatherTo.value.toArray(), ...this.#gatherProgress.value.toArray()]);
+            gatherCut.set(nx / length, ny / length, nz / length, (nx * point[0] + ny * point[1] + nz * point[2]) / length);
+        } else gatherCut.set(0, 0, 0, -1);
+        this.#gatherFrame.set([...gatherFrom.toArray(), ...gatherTo.toArray(), ...progress.toArray()]);
     }
 
     #lodEye(eye) {
         const g = this.gather;
         if (!g || g.progress < 0.5) return eye;
-        const from = this.#gatherFrom.value;
-        const to = this.#gatherTo.value;
+        const from = this.#row('gatherFrom');
+        const to = this.#row('gatherTo');
         return [0, 1, 2].map((i) => from.getComponent(i) + (eye[i] - to.getComponent(i)) / to.w);
     }
 
     async hitTest(ray, maxDistance = 300) {
-        if (!this.splatRenderer) return null;
+        if (!this.scene) return null;
         const o = ray.origin,
             d = ray.direction;
         const h = Math.hypot(d.x, d.z);
         if (h < 0.02) return null;
         const pick = { start: [o.x, o.y, o.z], dir: [d.x / h, d.z / h], slope: d.y / h, curve: 0, maxU: maxDistance * h };
-        const u = await this.splatRenderer.hitTest(pick);
+        const u = await this.#pool.hitTest(this, pick);
         return u === null ? null : new Vector3(o.x + pick.dir[0] * u, o.y + pick.slope * u, o.z + pick.dir[1] * u);
     }
 
     dispose() {
+        if (this.#disposed) return;
+        this.#disposed = true;
         if (this.#ply) closePly(this.#ply);
         this.#ply = null;
-        this.geometry.dispose();
-        this.material.dispose();
-        // The splat renderer owns the GPU buffers. Three separately tracks the
-        // storage attributes wrapping them and releases its bindings on dispose.
-        for (const attribute of this.#storageBindings) attribute.dispose();
-        this.#storageBindings = [];
-        this.splatRenderer?.destroy();
-        this.splatRenderer = null;
+        this.slice?.release();
+        this.slice = null;
         this.scene = null;
+        this.#pool?.leave(this);
+        this.#pool = null;
     }
 }

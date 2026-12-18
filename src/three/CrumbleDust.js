@@ -1,7 +1,8 @@
-import { Matrix4, Sprite, SpriteNodeMaterial } from 'three/webgpu';
-import { Fn, If, clamp, dot, float, floatBitsToUint, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { Matrix4, Sprite, SpriteNodeMaterial, Vector3 } from 'three/webgpu';
+import { Fn, If, clamp, dot, float, floatBitsToUint, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, sin, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { crumbleHeights, crumbleMove, crumblePiece, crumbleTimes } from './crumble.js';
 import { CAPTURE_PX } from './surfaceCapture.js';
+import { riverOffsetNode } from './RiverStrip.js';
 
 const MIN_GRAIN_M = 0.06;
 const GRAIN_RANGE = 12;
@@ -11,13 +12,22 @@ const LANDING_CANDIDATES = 6;
 const MIN_TARGET_ALPHA = 0.25;
 const FALL_LINEAR = 0.45;
 const DRIFT_FROM = 0.1;
-const PUFF_STRIDE = 60;
+const PUFF_STRIDE = 25;
 const PUFF_MIN_M = 3;
 const PUFF_MAX_M = 10;
 const PUFF_GROW_S = 3;
 const PUFF_SPREAD_MPS = 1.2;
-const PUFF_OPACITY = 0.1;
+const PUFF_OPACITY = 0.14;
 const PUFF_LIGHT = [0.78, 0.58, 0.4];
+const COURSE_JOINED_AT = 0.3;
+const COURSE_LEFT_FROM = 0.55;
+export const COURSE_ARRIVED_AT = 0.85;
+const PULLED_AT = 0.06;
+const COURSE_LIFT_HOVERS = 0.6;
+const COURSE_GUST_HOVERS = 0.45;
+const COURSE_GUST_LENGTH_HOVERS = 6;
+const COURSE_GUST_PER_S = 0.25;
+const COURSE_PUFF_SPREAD_HOVERS = 1.2;
 
 export const landingTime = Fn(([p, origin, toward, radius, height, startS, endS]) => {
     const d = p.sub(origin);
@@ -38,6 +48,14 @@ export class CrumbleDust extends Sprite {
     #gatherStart = uniform(0);
     #gatherEnd = uniform(1);
     #minFlight = uniform(1);
+    #courseOrigin = uniform(new Vector3());
+    #courseForward = uniform(new Vector3(0, 0, -1));
+    #courseSide = uniform(new Vector3(1, 0, 0));
+    #courseFromM = uniform(0);
+    #courseSpanM = uniform(1);
+    #courseHoverM = uniform(0);
+    #courseReachM = uniform(0);
+    #followCourse = uniform(0);
     #init;
     #assign = [];
     #step;
@@ -60,7 +78,17 @@ export class CrumbleDust extends Sprite {
         this.#life.value = seconds;
     }
 
-    start({ startS, endS, minFlightS }) {
+    start({ startS, endS, minFlightS, course = null }) {
+        this.#followCourse.value = course ? 1 : 0;
+        if (course) {
+            this.#courseFromM.value = course.fromM;
+            this.#courseHoverM.value = course.hoverM;
+            this.#courseReachM.value = course.reachM;
+            this.#courseOrigin.value.copy(course.origin);
+            this.#courseForward.value.copy(course.forward);
+            this.#courseSide.value.copy(course.side);
+            this.#courseSpanM.value = course.spanM;
+        }
         this.#gatherStart.value = startS;
         this.#gatherEnd.value = endS;
         this.#minFlight.value = minFlightS;
@@ -224,9 +252,32 @@ export class CrumbleDust extends Sprite {
             const flight = clamp(fx.time.sub(released.w).div(flightS), 0, 1);
             const drop = flight.mul(FALL_LINEAR).add(flight.mul(flight).mul(1 - FALL_LINEAR));
             const drift = smoothstep(DRIFT_FROM, 1, flight);
-            const path = vec3(mix(released.x, target.x, drift), mix(released.y, target.y, drop), mix(released.z, target.z, drift));
-            const pull = select(gathered, smoothstep(0, 0.3, flight), float(0));
+            const straight = vec3(mix(released.x, target.x, drift), mix(released.y, target.y, drop), mix(released.z, target.z, drift));
+            const alongOf = (point) => dot(point.sub(this.#courseOrigin), this.#courseForward);
+            const swayAt = (along) => riverOffsetNode(along, this.#courseFromM, this.#courseSpanM);
+            const besideOf = (point) => dot(point.sub(this.#courseOrigin), this.#courseSide).sub(swayAt(alongOf(point)));
+            const joined = smoothstep(0, COURSE_JOINED_AT, flight);
+            const leaving = smoothstep(COURSE_LEFT_FROM, 1, flight);
+            const along = mix(alongOf(released.xyz), alongOf(target.xyz), smoothstep(0, COURSE_ARRIVED_AT, flight));
+            const beside = besideOf(released.xyz).mul(joined.oneMinus()).add(besideOf(target.xyz).mul(leaving));
+            const carried = this.#courseOrigin.add(this.#courseForward.mul(along)).add(this.#courseSide.mul(swayAt(along).add(beside)));
+            const glide = smoothstep(0, COURSE_ARRIVED_AT, flight);
+            const liftOver = (share) => sin(share.mul(Math.PI)).mul(this.#courseHoverM).mul(COURSE_LIFT_HOVERS);
+            const gustAt = (alongM, strength) =>
+                mx_noise_vec3(vec3(alongM.div(this.#courseHoverM.max(1e-4).mul(COURSE_GUST_LENGTH_HOVERS)), hash(float(index)).mul(40), fx.time.mul(COURSE_GUST_PER_S)))
+                    .mul(this.#courseHoverM)
+                    .mul(COURSE_GUST_HOVERS)
+                    .mul(strength);
+            const carriedY = mix(mix(released.y, this.#courseOrigin.y.add(this.#courseHoverM), glide).add(liftOver(glide)), target.y, leaving);
+            const path = mix(straight, vec3(carried.x, carriedY, carried.z).add(gustAt(along, joined.mul(leaving.oneMinus()))), this.#followCourse);
+            const pull = select(gathered, mix(smoothstep(0, PULLED_AT, flight), 1, this.#followCourse), float(0));
             const life = this.#life.mul(mix(0.7, 1.4, smallness));
+            const adrift = clamp(grain.w.div(life), 0, 1);
+            const adriftAlong = alongOf(released.xyz).add(this.#courseReachM.mul(adrift));
+            const adriftBeside = besideOf(released.xyz).mul(smoothstep(0, COURSE_JOINED_AT, adrift).oneMinus());
+            const adriftFlat = this.#courseOrigin.add(this.#courseForward.mul(adriftAlong)).add(this.#courseSide.mul(swayAt(adriftAlong).add(adriftBeside)));
+            const adriftY = mix(released.y, this.#courseOrigin.y.add(this.#courseHoverM), smoothstep(0, COURSE_ARRIVED_AT, adrift)).add(liftOver(adrift));
+            const loose = mix(grain.xyz, vec3(adriftFlat.x, adriftY, adriftFlat.z).add(gustAt(adriftAlong, smoothstep(0, COURSE_JOINED_AT, adrift))), this.#followCourse);
             const lifeFade = float(1).sub(smoothstep(life.mul(0.6), life, grain.w));
             const landFade = float(1).sub(smoothstep(0.85, 1, flight));
             return {
@@ -234,7 +285,7 @@ export class CrumbleDust extends Sprite {
                 released,
                 gathered,
                 flight,
-                shown: mix(grain.xyz, path, pull),
+                shown: select(gathered, mix(grain.xyz, path, pull), loose),
                 fade: select(gathered, landFade, lifeFade).mul(step(0, grain.w)),
                 tint: mix(look.rgb, targetLook.rgb, select(gathered, smoothstep(0.25, 0.95, flight), float(0))),
             };
@@ -258,7 +309,8 @@ export class CrumbleDust extends Sprite {
         const puff = view(puffIndex);
         const puffSeed = (k) => hash(float(puffIndex).mul(17).add(k));
         const ageS = max(fx.time.sub(puff.released.w), 0);
-        const billow = vec3(puffSeed(1).sub(0.5), puffSeed(2).mul(0.5), puffSeed(3).sub(0.5)).mul(ageS.mul(PUFF_SPREAD_MPS)).mul(fx.unit);
+        const spreadM = mix(ageS.mul(PUFF_SPREAD_MPS).mul(fx.unit), smoothstep(0, PUFF_GROW_S, ageS).mul(this.#courseHoverM).mul(COURSE_PUFF_SPREAD_HOVERS), this.#followCourse);
+        const billow = vec3(puffSeed(1).sub(0.5), puffSeed(2).mul(0.5), puffSeed(3).sub(0.5)).mul(spreadM);
         const puffSize = mix(PUFF_MIN_M, PUFF_MAX_M, smoothstep(0, PUFF_GROW_S, ageS)).mul(puffSeed(4).mul(0.6).add(0.7)).mul(fx.unit);
         const softness = disc.length().mul(disc.length()).mul(-3).exp();
         const cloudMaterial = new SpriteNodeMaterial({ transparent: true, depthWrite: false });
@@ -277,4 +329,4 @@ export class CrumbleDust extends Sprite {
     }
 }
 
-export const siteSignature = (sites) => sites.map((site) => `${site.source.ranges.map((r) => `${r.base}:${r.count}`).join(',')}|${site.radius}|${site.height}`).join(';');
+export const siteSignature = (sites) => sites.map((site) => `${site.source.generation}/${site.source.ranges.map((r) => `${r.base}:${r.count}`).join(',')}|${site.radius}|${site.height}`).join(';');

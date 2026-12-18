@@ -17,6 +17,7 @@ import {
     PlaneGeometry,
     PositionalAudio,
     Quaternion,
+    Raycaster,
     RingGeometry,
     Sphere,
     SphereGeometry,
@@ -27,11 +28,12 @@ import {
     Vector3,
     VideoTexture,
 } from 'three/webgpu';
+import { cameraFar, float, positionView } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { GaussianSplats } from '../three/GaussianSplats.js';
 import { Tileset } from '../three/Tileset.js';
-import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, placeholderTexture, titleTextTexture } from './labels.js';
+import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, placeholderTexture, posterTextTexture, titleTextTexture } from './labels.js';
 import { DustSmudge } from '../three/DustSmudge.js';
 import { VideoFrames } from '../three/VideoFrames.js';
 import { VideoRelief } from '../three/VideoRelief.js';
@@ -39,26 +41,29 @@ import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
+import { RiverStrip, riverOffset } from '../three/RiverStrip.js';
 
-const notDrawnYet = new Set(['Light', 'CollisionMap', 'WalkableSurface']);
+const notDrawnYet = new Set(['Light', 'WalkableSurface']);
 const DARK_SHADE = new Color(0x15110d);
 const LIGHT_SHADE = new Color(0x5e5144);
 const GLASS_NAME = /glass|window|windshield|windscreen/i;
 const RING_LINE_M = 0.04;
 const RING_LIFT_M = 0.01;
-const TURNTABLE_OPACITY = 0.3;
-const TURNTABLE_HOVER_OPACITY = 0.65;
 const TURNTABLE_VELOCITY_SMOOTH_S = 0.06;
 const TURNTABLE_HELD_STILL_S = 0.08;
 const TURNTABLE_STOP_RAD_PER_S = 0.005;
 const TURNTABLE_GRAB_DEG = 3;
-const TURNTABLE_GRAB_SHARE = 0.05;
 const TURNTABLE_AXIS = new Vector3(0, 1, 0);
+const RIVER_STOP_M_PER_S_SHARE = 0.002;
+const RIVER_SETTLED_SHARE = 0.0005;
+const RIVER_GRAB_SHARE = 0.25;
+const RIVER_NEAR_LEADS = 1.5;
+const RIVER_DUST_HOVER_WIDTHS = 0.6;
 const SOUND_DRIFT_S = 0.15;
 const AUDIO_REF_DISTANCE_M = 1.5;
 const POOL_PER_BUDGET = 2;
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
-const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
+const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'snowcover', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
 
 // Move only a loaded payload between actor roots. The actor transforms,
 // authored children, rules and callbacks continue to belong to their World.
@@ -145,7 +150,7 @@ class SplatNode extends NodeBase {
         if (!source.splats) return;
         const splats = source.splats;
         const state = {};
-        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','focus','fog','gather','budget','finestLod']) {
+        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','dim','focus','fog','gather','budget','finestLod']) {
             state[key] = splats[key];
         }
         for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather']) splats[field] = null;
@@ -315,7 +320,7 @@ class AnnotationNode extends NodeBase {
     constructor(def, ctx) {
         super(def, ctx);
         const onCamera = this.props.placement === 'camera';
-        this.labels = this.props.style === 'dust' ? this.#dust(onCamera) : [this.#label(onCamera)];
+        this.labels = this.props.style === 'dust' ? this.#dust(onCamera) : this.props.style === 'poster' ? [this.#poster(onCamera)] : [this.#label(onCamera)];
         this.object.add(...this.labels, ...(this.smudge ? [this.smudge] : []));
         this.parent = onCamera ? 'camera' : null;
         this.uniforms = { opacity: 1 };
@@ -329,6 +334,14 @@ class AnnotationNode extends NodeBase {
         label.scale.set(heightM * aspect, heightM, 1);
         if (onCamera) label.renderOrder = 900;
         return label;
+    }
+
+    #poster(onCamera) {
+        const { texture, aspect } = posterTextTexture(this.props.text, this.props.font);
+        const widthM = this.props.widthM ?? 1;
+        const text = new Mesh(new PlaneGeometry(widthM, widthM / aspect), new MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, depthTest: !onCamera, side: DoubleSide }));
+        text.renderOrder = onCamera ? 1002 : 1;
+        return text;
     }
 
     #dust(onCamera) {
@@ -412,6 +425,8 @@ class EffectNode extends NodeBase {
                 tiles.shadow = { sunrise: true, progress: u.progress ?? 1, featherM: (u.featherM ?? 8) * scale, restM: (u.restM ?? 6) * scale, azimuthDeg: u.azimuthDeg ?? 0, startDeg: u.startDeg ?? -90 };
             } else if (effect === 'rivers' && tiles) {
                 tiles.rivers = u.progress ?? 1;
+            } else if (effect === 'snowcover' && tiles) {
+                tiles.snow = u.cover ?? 0;
             } else if (effect === 'vignette' && tiles) {
                 tiles.setEdgeFade({ center, radius: (u.radiusM ?? 1e6) * scale, feather: (u.featherM ?? 1) * scale });
             } else if (effect === 'sculpt' && tiles) {
@@ -426,7 +441,7 @@ class EffectNode extends NodeBase {
             } else if (effect === 'fade' && tiles) {
                 tiles.opacity = u.opacity ?? 1;
             } else if (effect === 'reveal' && splats) {
-                splats.reveal = (u.progress ?? 1) >= 1 ? null : { progress: u.progress ?? 1, center: center.clone() };
+                splats.reveal = (u.progress ?? 1) >= 1 || this.ctx.authoringBase ? null : { progress: u.progress ?? 1, center: center.clone() };
             } else if (effect === 'vignette' && splats) {
                 splats.vignette = { center: center.clone(), radius: (u.radiusM ?? 1e6) * scale, feather: (u.featherM ?? 1) * scale };
             } else if (effect === 'focus' && splats) {
@@ -521,25 +536,32 @@ class ParticlesNode extends NodeBase {
             if (!this.playing) tiles.dust = null;
             return;
         }
-        tiles.dust = { count: this.props.count ?? 10000, windMps: withSceneWind(this.props.windMps ?? [0, 0, 0], this.ctx), lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById, tiles) };
+        const river = nodeById(this.props.along);
+        const course = river?.course?.() ?? null;
+        if (course) river.uniforms.reach = Math.min((tiles.dustLead * river.lengthM) / river.mistFarM, 1);
+        tiles.dust = { count: this.props.count ?? 10000, windMps: withSceneWind(this.props.windMps ?? [0, 0, 0], this.ctx), lifeS: this.props.lifeS ?? 4, into: this.#sites(nodeById, tiles, course), course };
     }
 
-    #sites(nodeById, tiles) {
+    #sites(nodeById, tiles, course) {
         const ids = this.props.into ?? [];
         const ready = ids.map((id) => nodeById(id)?.splats).filter(Boolean);
         if (this.#into?.length === ready.length && this.#into.every((site, i) => site.splats === ready[i])) {
-            for (const site of this.#into) this.#place(site, tiles);
+            for (const site of this.#into) this.#place(site, tiles, course);
             return this.#into;
         }
-        this.#into = ready.map((splats) => this.#place({ splats, origin: new Vector3(), toward: new Vector3(1, 0, 0) }, tiles));
+        this.#into = ready.map((splats) => this.#place({ splats, origin: new Vector3(), toward: new Vector3(1, 0, 0) }, tiles, course));
         return this.#into;
     }
 
-    #place(site, tiles) {
+    #place(site, tiles, course) {
         const scale = site.splats.parent.matrixWorld.getMaxScaleOnAxis();
         site.splats.parent.getWorldPosition(site.origin);
         const source = tiles.boundingSphere()?.center;
-        if (source) site.toward.set(site.origin.x - source.x, 0, site.origin.z - source.z);
+        if (course) {
+            const fromStart = site.origin.clone().sub(course.origin);
+            const beside = fromStart.dot(course.side) - riverOffset(fromStart.dot(course.forward), { fromM: course.fromM, toM: course.fromM + course.spanM });
+            site.toward.copy(course.side).multiplyScalar(beside < 0 ? -1 : 1);
+        } else if (source) site.toward.set(site.origin.x - source.x, 0, site.origin.z - source.z);
         if (site.toward.lengthSq() < 1e-8) site.toward.set(1, 0, 0);
         site.toward.normalize();
         site.radius = (this.props.gatherRadiusM ?? 22) * scale;
@@ -899,24 +921,24 @@ class TurntableNode extends NodeBase {
     constructor(def, ctx) {
         super(def, ctx);
         this.radiusM = this.props.radiusM ?? 1;
-        this.widthM = this.props.widthM ?? this.radiusM * 0.005;
         this.uniforms = { opacity: 1 };
         this.dampS = this.props.dampS ?? 0.6;
-        const material = new MeshBasicMaterial({ color: ctx.options.linkColor, transparent: true, opacity: TURNTABLE_OPACITY, depthWrite: false, side: DoubleSide });
-        this.band = new Mesh(new RingGeometry(this.radiusM - this.widthM / 2, this.radiusM + this.widthM / 2, 128), material);
-        this.band.rotation.x = -Math.PI / 2;
-        this.object.add(this.band);
+    }
+
+    get hovered() {
+        return this.#hovered;
     }
 
     set hovered(on) {
         this.#hovered = on;
-        this.band.material.color.set(on ? this.ctx.options.linkHoverColor : this.ctx.options.linkColor);
+    }
+
+    get turnable() {
+        return this.uniforms.opacity >= 0.5;
     }
 
     render(get) {
         this.targets = [this.props.target].flat().map(get).filter(Boolean);
-        this.band.material.opacity = (this.#hovered ? TURNTABLE_HOVER_OPACITY : TURNTABLE_OPACITY) * this.uniforms.opacity;
-        this.band.visible = this.uniforms.opacity > 0;
         if (!this.#spinning) return;
         const nowMs = performance.now();
         const dtS = Math.min((nowMs - this.#lastSpinMs) / 1000, 0.1);
@@ -949,11 +971,11 @@ class TurntableNode extends NodeBase {
     }
 
     hit(raycaster) {
-        if (this.uniforms.opacity < 0.5) return null;
+        if (!this.turnable) return null;
         const at = this.angleAt(raycaster);
         if (!at) return null;
-        const slack = Math.max(this.radiusM * TURNTABLE_GRAB_SHARE, (at.distanceM * Math.tan((TURNTABLE_GRAB_DEG * Math.PI) / 180)) / this.object.matrixWorld.getMaxScaleOnAxis());
-        return Math.abs(at.radius - this.radiusM) <= slack ? at : null;
+        if (at.radius <= this.radiusM) return at;
+        return this.targets.some((target) => target.tileset?.hitTest(raycaster.ray)) ? at : null;
     }
 
     turn(deltaRad) {
@@ -967,6 +989,166 @@ class TurntableNode extends NodeBase {
     #rotate(deltaRad) {
         this.#turn.setFromAxisAngle(TURNTABLE_AXIS, deltaRad);
         for (const target of this.targets) target.object.quaternion.premultiply(this.#turn);
+    }
+}
+
+class RiverNode extends NodeBase {
+    targets = [];
+    stops = [];
+    #plane = new Plane();
+    #normal = new Vector3();
+    #origin = new Vector3();
+    #point = new Vector3();
+    #velocityMPerS = 0;
+    #lastSlideMs = 0;
+    #sliding = false;
+    #settling = false;
+    #lastStepMs = 0;
+    #hovered = false;
+
+    constructor(def, ctx) {
+        super(def, ctx);
+        const p = this.props;
+        this.widthM = p.widthM ?? 1;
+        this.lengthM = p.lengthM ?? 10;
+        this.leadM = p.leadM ?? this.widthM * 4;
+        this.front = new Vector3().fromArray(p.front ?? [0, 0, 0]);
+        this.shape = { fromM: -this.leadM * RIVER_NEAR_LEADS, toM: this.lengthM + this.leadM };
+        this.mistNearM = p.mistNearM ?? this.lengthM * 0.15;
+        this.mistFarM = p.mistFarM ?? this.lengthM * 0.45;
+        this.dampS = p.dampS ?? 0.6;
+        this.settlePerS = p.settlePerS ?? 5;
+        this.uniforms = { opacity: 1, reach: 1 };
+        this.radPerM = 1 / (this.lengthM + 2 * this.leadM);
+        this.strip = new RiverStrip({ widthM: this.widthM, ...this.shape, bankRadM: p.bankRadM ?? 0,
+            edgeFeather: p.edgeFeather, color: p.color, mistNearM: this.mistNearM, mistFarM: this.mistFarM });
+        this.object.add(this.strip);
+    }
+
+    set hovered(on) {
+        this.#hovered = on;
+    }
+
+    get panM() {
+        const track = this.targets[0]?.object;
+        return track ? track.position.z - this.front.z : 0;
+    }
+
+    alongOf(stop) {
+        return -(stop.def.position?.[2] ?? 0);
+    }
+
+    positionAt(alongM, track = this.targets[0]?.object) {
+        const along = Math.min(Math.max(alongM, 0), this.lengthM);
+        return new Vector3(this.front.x - riverOffset(along, this.shape), track?.position.y ?? 0, this.front.z + along);
+    }
+
+    #slideTo(alongM) {
+        for (const target of this.targets) target.object.position.copy(this.positionAt(alongM, target.object));
+    }
+
+    render(get) {
+        this.targets = [this.props.target].flat().map(get).filter(Boolean);
+        this.stops = [this.props.stops ?? []].flat().map(get).filter(Boolean);
+        const nowMs = performance.now();
+        const dtS = Math.min((nowMs - this.#lastStepMs) / 1000, 0.1);
+        this.#lastStepMs = nowMs;
+        if (this.#sliding) {
+            this.#slideTo(this.panM + this.#velocityMPerS * dtS);
+            this.#velocityMPerS *= Math.exp(-dtS / this.dampS);
+            if (Math.abs(this.#velocityMPerS) < this.lengthM * RIVER_STOP_M_PER_S_SHARE) {
+                this.#sliding = false;
+                this.#settling = this.stops.length > 0;
+            }
+        } else if (this.#settling) {
+            const pan = this.panM;
+            const nearest = this.stops.map((stop) => this.alongOf(stop)).reduce((best, along) => (Math.abs(along - pan) < Math.abs(best - pan) ? along : best));
+            if (Math.abs(nearest - pan) < this.lengthM * RIVER_SETTLED_SHARE) this.#settling = false;
+            else this.#slideTo(pan + (nearest - pan) * Math.min(dtS * this.settlePerS, 1));
+        }
+        const pan = this.panM;
+        const track = this.targets[0]?.object;
+        if (track) this.strip.position.set(track.position.x - this.object.position.x, 0, track.position.z - this.object.position.z);
+        this.strip.frontM = pan;
+        this.strip.mist = !this.ctx.authoring;
+        const reach = this.uniforms.reach ?? 1;
+        this.strip.reach = reach;
+        this.strip.opacity = this.uniforms.opacity;
+        this.strip.visible = this.uniforms.opacity > 0;
+        for (const stop of this.stops) {
+            const awayM = Math.abs(this.alongOf(stop) - pan);
+            const sweptM = this.shape.fromM - pan + (this.mistFarM + this.mistNearM - this.shape.fromM + pan) * reach;
+            const swept = Math.min(Math.max((sweptM - (this.alongOf(stop) - pan)) / Math.max(this.mistNearM, 1e-6), 0), 1);
+            const clear = this.ctx.authoring ? 1 : (1 - Math.min(Math.max((awayM - this.mistNearM) / Math.max(this.mistFarM - this.mistNearM, 1e-6), 0), 1)) * swept;
+            if (stop.label) {
+                stop.label.material.opacity = clear * clear;
+                stop.target.visible = clear > 0;
+                continue;
+            }
+            stop.object.traverse((o) => {
+                if (!(o instanceof GaussianSplats)) return;
+                o.dim = clear * clear;
+                o.visible = clear > 0;
+            });
+        }
+    }
+
+    course() {
+        const m = this.strip.matrixWorld;
+        const scale = m.getMaxScaleOnAxis();
+        return {
+            origin: new Vector3().setFromMatrixPosition(m),
+            forward: new Vector3(0, 0, -1).transformDirection(m),
+            side: new Vector3(1, 0, 0).transformDirection(m),
+            fromM: this.shape.fromM * scale,
+            spanM: (this.shape.toM - this.shape.fromM) * scale,
+            hoverM: this.widthM * scale * RIVER_DUST_HOVER_WIDTHS,
+            reachM: this.mistFarM * scale,
+        };
+    }
+
+    grab() {
+        this.#sliding = false;
+        this.#settling = false;
+        this.#velocityMPerS = 0;
+        this.#lastSlideMs = performance.now();
+    }
+
+    release() {
+        const nowMs = performance.now();
+        if ((nowMs - this.#lastSlideMs) / 1000 > TURNTABLE_HELD_STILL_S) this.#velocityMPerS = 0;
+        this.#sliding = true;
+        this.#lastStepMs = nowMs;
+    }
+
+    angleAt(raycaster) {
+        const track = this.targets[0]?.object;
+        if (!track?.parent) return null;
+        const m = this.object.matrixWorld;
+        this.#plane.setFromNormalAndCoplanarPoint(this.#normal.copy(TURNTABLE_AXIS).transformDirection(m), this.#origin.setFromMatrixPosition(m));
+        if (!raycaster.ray.intersectPlane(this.#plane, this.#point)) return null;
+        const distanceM = this.#point.distanceTo(raycaster.ray.origin);
+        const local = track.parent.worldToLocal(this.#point.clone());
+        const pan = this.panM;
+        const alongM = pan + this.front.z - local.z;
+        return { angleRad: local.z * this.radPerM, shoreM: this.strip.shoreDistanceM(local.x - track.position.x, alongM), alongM, distanceM, point: this.#point.clone() };
+    }
+
+    hit(raycaster) {
+        if (this.uniforms.opacity < 0.5) return null;
+        const at = this.angleAt(raycaster);
+        if (!at || at.alongM < -this.leadM || at.alongM > this.lengthM + this.leadM) return null;
+        const slack = Math.max(this.widthM * RIVER_GRAB_SHARE, (at.distanceM * Math.tan((TURNTABLE_GRAB_DEG * Math.PI) / 180)) / this.object.matrixWorld.getMaxScaleOnAxis());
+        return at.shoreM <= slack ? at : null;
+    }
+
+    turn(deltaRad) {
+        const deltaM = deltaRad / this.radPerM;
+        const nowMs = performance.now();
+        const dtS = Math.max((nowMs - this.#lastSlideMs) / 1000, 1e-3);
+        this.#velocityMPerS += (deltaM / dtS - this.#velocityMPerS) * (1 - Math.exp(-dtS / TURNTABLE_VELOCITY_SMOOTH_S));
+        this.#lastSlideMs = nowMs;
+        this.#slideTo(this.panM + deltaM);
     }
 }
 
@@ -1009,8 +1191,13 @@ class PlainNode extends NodeBase {
     }
 }
 
+const FADING_SOLID_ORDER = -0.5;
+
 class ModelNode extends NodeBase {
     model = null;
+    unfolded = 1;
+    #solid = new Map();
+    #drawnUnfolded = 1;
 
     get hasLoanableAsset() { return !!this.model; }
 
@@ -1027,12 +1214,70 @@ class ModelNode extends NodeBase {
         this.model = gltf.scene;
         if (this.props.look === 'dark') darken(this.model);
         if (this.props.look === 'black') blacken(this.model);
+        if (this.props.backdrop) pushBehind(this.model);
         this.object.add(this.model);
     }
 
     render() {
-        if (this.model) this.model.visible = !(this.ctx.dioramaShare > 0);
+        if (!this.model) return;
+        this.model.visible = this.unfolded > 0 && (this.unfolded < 1 || !(this.ctx.dioramaShare > 0));
+        if (this.unfolded === this.#drawnUnfolded) return;
+        this.#drawnUnfolded = this.unfolded;
+        this.model.traverse((part) => {
+            for (const material of [part.material ?? []].flat()) {
+                if (!this.#solid.has(material)) this.#solid.set(material, { transparent: material.transparent, opacity: material.opacity });
+                const solid = this.#solid.get(material);
+                material.transparent = solid.transparent || this.unfolded < 1;
+                material.opacity = solid.opacity * this.unfolded;
+                if (!solid.transparent) part.renderOrder = this.unfolded < 1 ? FADING_SOLID_ORDER : 0;
+            }
+        });
     }
+}
+
+const WALKABLE_NAME = /^ground/i;
+const COLLISION_WIRE_COLOR = 0x35e0ff;
+
+class CollisionMapNode extends NodeBase {
+    model = null;
+    #raycaster = new Raycaster();
+
+    async load() {
+        const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+        const gltf = await loader.loadAsync(this.ctx.assetUrl(this.props.src));
+        if (this.disposed) return;
+        const wire = new MeshBasicMaterial({ color: COLLISION_WIRE_COLOR, wireframe: true, side: DoubleSide });
+        const meshes = [];
+        gltf.scene.traverse((o) => {
+            if (!o.isMesh) return;
+            o.material = wire;
+            meshes.push(o);
+        });
+        const named = meshes.some((mesh) => WALKABLE_NAME.test(mesh.name));
+        for (const mesh of meshes) mesh.userData.walkable = !named || WALKABLE_NAME.test(mesh.name);
+        gltf.scene.visible = !!this.ctx.authoring;
+        this.model = gltf.scene;
+        this.object.add(this.model);
+    }
+
+    hit(ray, maxDistance = 300) {
+        if (!this.model) return null;
+        this.#raycaster.ray.copy(ray);
+        this.#raycaster.far = maxDistance;
+        const nearest = this.#raycaster.intersectObject(this.model, true)[0];
+        return nearest ? { point: nearest.point, distanceM: nearest.distance, walkable: nearest.object.userData.walkable } : null;
+    }
+}
+
+// Tuned: keeps a backdrop behind anything nearer than about 700 m with a 0.05 m near plane.
+const BACKDROP_DEPTH_SLIVER = 2e-5;
+
+function pushBehind(model) {
+    const farShare = positionView.z.negate().div(cameraFar).clamp(0, 1);
+    const depth = float(1).sub(float(BACKDROP_DEPTH_SLIVER).mul(float(1).sub(farShare)));
+    model.traverse((o) => {
+        for (const material of [o.material ?? []].flat()) material.depthNode = depth;
+    });
 }
 
 function isGlass(mesh) {
@@ -1123,9 +1368,11 @@ const TYPES = {
     Trigger: TriggerNode,
     Audio: AudioNode,
     Turntable: TurntableNode,
+    River: RiverNode,
     Placeholder: PlaceholderNode,
     VideoPlane: VideoPlaneNode,
     Model: ModelNode,
+    CollisionMap: CollisionMapNode,
 };
 
 export function createNode(def, ctx) {

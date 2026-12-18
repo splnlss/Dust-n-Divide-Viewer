@@ -33,9 +33,11 @@ controls, VR and the HUD.
 
 ### With three.js
 
-`GaussianSplats` is a three.js mesh: three.js draws it in its own passes, sorted with the scene's
+`GaussianSplats` is a three.js object: three.js draws it in its own passes, sorted with the scene's
 other transparent objects, and meshes in front of it hide it. Sorting and level of detail run on the
 GPU before three.js draws.
+All `GaussianSplats` on one renderer share one splat pool, one depth sort and one draw call, so
+overlapping splat scenes blend in the right order. Up to 16 can be visible at once.
 three.js 0.187 is a peer dependency, so install it in your app:
 
 ```js
@@ -93,7 +95,8 @@ With `into`, a list of `{ splats, origin, radius, height }` (world space), every
 moment it is released: it picks one of the splat's own Gaussians as its landing spot, spirals down a funnel over the splat's
 `origin` and lands as that Gaussian appears. The splat is built point by point through its `materialize` effect, which the
 tileset drives so grains and Gaussians share one landing time per point. A splat builds from its side nearest the tileset
-to its far side, and from the ground up. `GaussianSplats.prepare(camera)` decodes a hidden
+to its far side, and from the ground up. With `course`, `{ origin, forward, side, swayM, swayLengthM, hoverM, reachM }` (world space), the grains join that
+swaying line, ride `hoverM` above it and leave it beside their splat, grains with no splat to land in ride it for `reachM` and fade, and each splat builds from its side on the line to its far side; a story `Particles` node gets it from the `River` it names as `along`, and raises that river's `reach` in step with the leading grains (`tileset.dustLead`, 0 to 1). `GaussianSplats.prepare(camera)` decodes a hidden
 splat's coarsest level, which the grains need to aim at it. A haze of large, faint puffs rides along with every 60th grain and billows out as it falls, so the
 streams read as a dust cloud without simulating anything extra.
 
@@ -209,7 +212,9 @@ group stands, once the splat has loaded: the open flight loads it if needed and 
 the proxy (or the splat) pulses brighter and a pulsing "Loading…" label floats above it. With
 `proxy` naming a small splat in the same group, drawn in the splat's place while it is small, the proxy stays shown
 while the splat loads and is swapped for it when the scene unfolds; back in diorama mode the proxy takes over again
-once the scene has shrunk into its spot, and opening another site frees the splat. Diorama mode afterwards shrinks the scene back to the spot and scale it opened from; with `wheel` naming
+once the scene has shrunk into its spot, and opening another site frees the splat. With `with` naming other nodes
+of the scene (a far splat, a terrain model), they are shown and hidden together with the splat: a splat among them unfolds and
+gathers with it, a model fades in as the unfold ends and out as the gather starts, and none of them is drawn while the proxy stands in. Diorama mode afterwards shrinks the scene back to the spot and scale it opened from; with `wheel` naming
 a group the splat's group sits on, the wheel is turned so that spot is the one nearest the viewer, and each toggle emits `diorama`
 or `scene` on the story point for rules to show or hide the rest of the model. An `Annotation` with
 `style: "dust"` is a title: its text, in the `font` family the app loads before the story starts, floats `textOffsetM`
@@ -223,7 +228,7 @@ its `placeholder` text. Either way it is hidden in diorama mode. With `audio` it
 within 0.15 s of the video; it fires `ended` when a video that doesn't loop finishes, and `resume` plays it again only if
 it was playing when last stopped. `squash` (0.35) scales its depth about the pack's pivot (1 keeps the measured depth).
 A `Model` loads a `.glb` (meshopt-compressed ones too); `look: "dark"` repaints every surface in dark earth tones by its
-brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `Audio` streams `src` from the first `play`: with
+brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `backdrop: true` always draws it behind every other node, for far scenery such as mountains. A `CollisionMap` loads a `.glb` that is never drawn in a playthrough and drawn as a wireframe while authoring; `World.walkableHit(ray)` gives the point on its mesh named `ground`, or nothing when another of its meshes is hit first. `Audio` streams `src` from the first `play`: with
 `placement: "camera"` it is heard as is, otherwise from the node, `refDistanceM` and `rolloff` setting how it fades with
 distance; `pause` holds its place, `resume` plays it again only if it was playing when last paused, `stop` rewinds it (once it has ended, only after `stop` does `play` start it again), it fires `ended` when done, and `volume` and `loop` apply.
 A `VideoPlane` is the same with a picture: a flat screen `widthM` wide (and `heightM`, or the video's aspect) showing
@@ -236,7 +241,13 @@ height. A `Turntable` draws a flat ring of `radiusM` (and `widthM`, 0.5% of that
 from the ray's start, while its `opacity` is at least 0.5) and where, as `{ node, at }`,
 `node.angleAt(raycaster)` gives the angle the ray points to around it, `node.turn(deltaRad)` turns its `target` node (or
 each of a list of them) by that much about the vertical of its parent, and `node.hovered` lights it up. Call `node.grab()` when a drag starts and `node.release()` when it ends: the ring keeps turning at
-the speed it was dragged at and slows to a stop over about `dampS` (0.6) seconds, unless it was held still before letting go. A `Hotspot`'s `label` is `options.linkLabelHeight` (0.16) tall in the hotspot's own units, so it shrinks with a diorama, but never
+the speed it was dragged at and slows to a stop over about `dampS` (0.6) seconds, unless it was held still before letting go. A `River` is dragged the same way and answers the same calls, but slides where a `Turntable` turns: it draws a strip `widthM` wide
+running `lengthM` away along -z from its origin (plus `leadM` at both ends), shaped by six miles of the Colorado River's meanders above Kremmling, Colorado, with the rivers and streams that join it there (course from
+OpenStreetMap contributors, ODbL, baked into `src/three/riverReach.js` by `node scripts/bake-river-reach.mjs`, scaled to the strip's length and nudged sideways to pass the story's sites), banked by `bankRadM`
+times the bend's curvature, up to 17°, in `color`, faded by its `opacity` uniform. Dragging moves its `target` node (or each of a list) along the strip, never past either
+end, so that the stretch being looked at lies at `front` in the target's parent; let go, it comes to rest on the nearest of its `stops`, the nodes placed
+along it inside the target. Stops within `mistNearM` of the front are clear, and from there to `mistFarM` their splats darken to black and their `Hotspot`
+labels fade out; raising its `reach` uniform from 0 to 1 sweeps the river and its stops into view one way only, from its near end, behind the viewer, away into the distance; a world made with `trackTransforms`, the view an editor edits in, shows the whole river with no mist. A `Flight` that opens a site names the river's target as its `wheel`, and the site then slides to the front where a turntable would turn it there. A `Hotspot`'s `label` is `options.linkLabelHeight` (0.16) tall in the hotspot's own units, so it shrinks with a diorama, but never
 less than `options.linkLabelMinDeg` (1.5°) as seen from the camera, so it stays readable from afar and in diorama mode.
 
 A `Placeholder` stands in for something still to come: a crossed-out ground plane `sizeM` wide with a crossed-out card
@@ -245,7 +256,11 @@ a vehicle still to come; without `under` it is hidden in diorama mode. With `und
 beneath it, it follows the splat into diorama mode. There `world.canFlip` is true, and `world.flip()` turns the diorama
 over about a level axis across the view, in `options.diorama.turnS` (2) seconds, so the underside comes up; called again
 it turns back, and leaving diorama mode turns it back too. `world.flipped` says which way up it is, the story point gets
-`flip` and `unflip` events, and while flipped `pickDiorama` gives nothing.
+`flip` and `unflip` events, and while flipped `pickDiorama` gives nothing. A `GaussianSplat` with `under` set to
+another splat is that splat's underside too: place it upside down beneath it. It is loaded and drawn only in that
+splat's diorama, cropped to a disc and cut at the seam between the two worlds (`options.diorama.islandOverlapM`), and the
+flip waits until it has loaded. While any diorama on a wheel or river is flipping or flipped it is an island: it shows
+the full splat in place of the proxy and grows to `options.diorama.islandScale` (2) times the size.
 
 ## Transitions
 
@@ -270,7 +285,10 @@ The splat and tileset classes carry the shader side:
 - A tileset's crumble (cracks, falling pieces, dust and its wind) is sized for the story's own metres: shrink the group
   holding a `Tileset` node and the crumble shrinks with it (`Tileset.unitFrame`).
 - `Tileset.rivers` (0–1) flows the rivers baked into the tiles (materials named like "river") in from the highest ground
-  down as light blue water; until then they show as dry riverbeds. `Tileset.setEdgeFade({ center, radius, feather })` fades the tiles out
+  down as rippling water with a pale front; until then they show as dry riverbeds. `Tileset.snow` (0–1, the `snowcover`
+  `ShaderEffect` with uniform `cover`) lays snow on the tiles from the peaks down as it rises, thinner on steep
+  faces, and melts it back up to the peaks as it falls. Its height is the relief above the smooth dome the tiles sit on,
+  not world height: 0.5 brings the snow line down to the mean elevation, 1 covers everything. `Tileset.setEdgeFade({ center, radius, feather })` fades the tiles out
   beyond a horizontal radius.
 - `BoxParticles` that fall (wind with a downward part) enter their box from the top after `restart()`, so snow and rain
   begin falling when they start instead of appearing everywhere at once.

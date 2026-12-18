@@ -20,6 +20,13 @@ export class RangeAllocator {
         }
         return -1;
     }
+    grow(capacity) {
+        const added = capacity - this.capacity;
+        if (added <= 0) return;
+        this.used += added;
+        this.release(this.capacity, added);
+        this.capacity = capacity;
+    }
     release(start, size) {
         let i = 0;
         while (i < this.free.length && this.free[i].start < start) i++;

@@ -30,6 +30,9 @@ export function defaultAssetUrl(story, path) {
 }
 const FRAME_PITCH_RAD = 25 / RAD_TO_DEG;
 const WARM_LIMIT_MS = 8000;
+const MODEL_FOLD_RATE = 3;
+const UNDERSIDE_TYPES = ['Placeholder', 'GaussianSplat'];
+const ISLAND_GROW_S = 1.5;
 const LOAD_RETRY_MS = 3000;
 const NO_TRANSFORMS = Object.freeze([]);
 const WIND_CHANGE_S = 3;
@@ -75,6 +78,7 @@ export class World extends Group {
     #preloads = new Set();
     #wantDiorama = null;
     #isolating = false;
+    #islandShare = 0;
     #isolated = [];
     #loadingLabel = null;
     #loadingAspect = 1;
@@ -98,6 +102,8 @@ export class World extends Group {
         this.#modes = new ModeSwitch(options.diorama);
         const nodes = scene.nodes ?? [];
         if (trackTransforms && !this.#rules.length) this.#authoringNodes = structuredClone(nodes);
+        this.#ctx.authoring = trackTransforms;
+        this.#ctx.authoringBase = !!this.#authoringNodes;
         this.#build(nodes, this);
         const firstLook = this.#nodes.get(this.#sequence[0])?.props.space;
         if (firstLook) {
@@ -155,7 +161,7 @@ export class World extends Group {
         this.updateMatrixWorld(true);
         const loads = [];
         for (const node of this.#nodes.values()) {
-            if (node.load && (this.#shown(node) || node.props.preload) && !this.#matchingAsset(borrowFrom, node.def.id, node)) loads.push(this.#ensureLoaded(node));
+            if (node.load && !this.#isUnderSplat(node) && (this.#shown(node) || node.props.preload) && !this.#matchingAsset(borrowFrom, node.def.id, node)) loads.push(this.#ensureLoaded(node));
         }
         const steps = loads.length + 2;
         let done = 0;
@@ -438,6 +444,10 @@ export class World extends Group {
         return this.#nodes.get(this.#point)?.props.title ?? null;
     }
 
+    get storyPointSite() {
+        return this.#nodes.get(this.#point)?.props.diorama ?? null;
+    }
+
     get storyPointNarration() {
         return this.#nodes.get(this.#point)?.props.narration ?? null;
     }
@@ -465,6 +475,7 @@ export class World extends Group {
         if (this.#pendingOpen && !this.#holdPendingOpen) this.#inScope(this.#pendingOpen.scope, this.#stepPendingOpen, camera);
         if (this.#wantDiorama) this.#inScope(this.#wantDiorama.scope, this.#stepWantDiorama);
         this.#stepDiorama(dtS);
+        for (const [splatNode, frame] of this.#dioramaFrames) this.#unfoldWith(frame.with, splatNode.splats?.gather ?? null, this.#shown(splatNode));
         this.#stepWind(dtS);
         this.updateMatrixWorld();
         this.#stepTriggers();
@@ -532,10 +543,15 @@ export class World extends Group {
         return raycaster.intersectObjects(targets, false)[0]?.object.userData.node ?? null;
     }
 
+    get turntable() {
+        for (const node of this.#nodes.values()) if (node.def.type === 'Turntable' && this.#shown(node) && node.turnable) return node;
+        return null;
+    }
+
     pickTurntable(raycaster) {
         let nearest = null;
         for (const node of this.#nodes.values()) {
-            if (node.def.type !== 'Turntable' || !this.#shown(node)) continue;
+            if ((node.def.type !== 'Turntable' && node.def.type !== 'River') || !this.#shown(node)) continue;
             const at = node.hit(raycaster);
             if (at && (!nearest || at.distanceM < nearest.at.distanceM)) nearest = { node, at };
         }
@@ -622,10 +638,19 @@ export class World extends Group {
         if (!this.#placeAttention() || !wheel) return;
         const slot = this.#slots.get(site).position;
         this.#flights = this.#flights.filter((flight) => flight.object !== wheel.object);
-        wheel.object.quaternion.setFromAxisAngle(UP, -Math.atan2(slot.x, slot.z));
+        const front = this.#frontOf(wheel, slot);
+        if (front.position) wheel.object.position.fromArray(front.position);
+        else wheel.object.quaternion.fromArray(front.quaternion);
         this.updateMatrixWorld(true);
         wheel.object.matrixWorld.clone().invert().multiply(siteWorld).decompose(site.position, site.quaternion, site.scale);
         this.updateMatrixWorld(true);
+    }
+
+    #frontOf(wheel, slot) {
+        for (const node of this.#nodes.values()) {
+            if (node.def.type === 'River' && [node.props.target].flat().includes(wheel.def.id)) return { position: node.positionAt(-slot.z, wheel.object).toArray() };
+        }
+        return { quaternion: new Quaternion().setFromAxisAngle(UP, -Math.atan2(slot.x, slot.z)).toArray() };
     }
 
     #slotWorld(site) {
@@ -634,7 +659,9 @@ export class World extends Group {
     }
 
     get canFlip() {
-        return this.#modes.diorama && this.#modes.progress === 1 && !!this.#dioramaNode && this.#undersides(this.#dioramaNode).length > 0;
+        if (!this.#modes.diorama || this.#modes.progress < 1 || !this.#dioramaNode) return false;
+        const undersides = this.#undersides(this.#dioramaNode);
+        return undersides.length > 0 && undersides.every((under) => !under.load || !this.#shown(under) || under.splats?.ready);
     }
 
     get flipped() {
@@ -652,7 +679,28 @@ export class World extends Group {
     }
 
     #undersides(node) {
-        return [...this.#nodes.values()].filter((other) => other.def.type === 'Placeholder' && other.props.under === node.def.id);
+        return [...this.#nodes.values()].filter((other) => UNDERSIDE_TYPES.includes(other.def.type) && other.props.under === node.def.id);
+    }
+
+    #isUnderSplat(node) {
+        return node.def.type === 'GaussianSplat' && !!node.props.under;
+    }
+
+    #gatherUnderSplats(gather, frame) {
+        for (const under of this.#nodes.values()) {
+            if (!this.#isUnderSplat(under)) continue;
+            const mine = !!frame && under.props.under === this.#dioramaNode?.def.id && this.#shown(under);
+            if (mine && this.#modes.diorama) this.#ensureLoaded(under);
+            if (!under.splats) continue;
+            const pulled = gather && mine;
+            under.splats.visible = !!pulled;
+            under.splats.gather = pulled ? { ...gather, radiusM: Math.min(gather.radiusM, under.boundingSphere().radius / Math.SQRT2), cut: this.#seamCut(frame.site, under, -1) } : null;
+        }
+    }
+
+    #seamCut(site, under, side) {
+        const seamY = site.worldToLocal(under.object.getWorldPosition(new Vector3())).y;
+        return { point: site.localToWorld(new Vector3(0, seamY - side * this.#modes.options.islandOverlapM, 0)), normal: UP.clone().multiplyScalar(side).transformDirection(site.matrixWorld) };
     }
 
     #placeUndersides() {
@@ -668,7 +716,7 @@ export class World extends Group {
             .multiply(new Matrix4().makeTranslation(-gather.from.x, -gather.from.y, -gather.from.z));
         const identity = new Matrix4();
         for (let i = 0; i < 16; i++) toSlot.elements[i] = identity.elements[i] + (toSlot.elements[i] - identity.elements[i]) * pulled;
-        for (const node of this.#undersides(this.#dioramaNode)) node.gatherMatrix = toSlot;
+        for (const node of this.#undersides(this.#dioramaNode)) if (node.def.type === 'Placeholder') node.gatherMatrix = toSlot;
     }
 
     pickDiorama(raycaster) {
@@ -699,18 +747,38 @@ export class World extends Group {
         this.#tintTilesetSkies();
         const frame = this.#dioramaNode && this.#dioramaFrames.get(this.#dioramaNode);
         this.#isolate(frame);
-        if (!this.#dioramaNode?.splats) return this.#placeUndersides();
-        if (frame && this.#modes.progress > 0) this.#modes.follow(this.#slotWorld(frame.site));
+        const island = !!frame && this.#modes.turning;
+        const islandStep = dtS / ISLAND_GROW_S;
+        this.#islandShare = island ? Math.min(1, this.#islandShare + islandStep) : Math.max(0, this.#islandShare - islandStep);
+        if (!this.#dioramaNode?.splats) {
+            this.#gatherUnderSplats(null, null);
+            return this.#placeUndersides();
+        }
+        if (frame && this.#modes.progress > 0) {
+            const { to, scale } = this.#slotWorld(frame.site);
+            const grown = this.#islandShare * this.#islandShare * (3 - 2 * this.#islandShare);
+            this.#modes.follow({ to, scale: scale * (1 + (this.#modes.options.islandScale - 1) * grown) });
+        }
         this.#placeUndersides();
         const gather = this.#modes.gather;
-        if (gather && frame) gather.cut = this.#floorCut(frame.site);
+        const islandUnder = island ? this.#undersides(this.#dioramaNode).find((under) => under.splats && this.#shown(under)) : null;
+        if (gather && frame) gather.cut = islandUnder ? this.#seamCut(frame.site, islandUnder, 1) : this.#floorCut(frame.site);
         this.#dioramaNode.splats.gather = gather;
+        this.#gatherUnderSplats(gather, frame);
         if (frame?.proxy?.splats) frame.proxy.splats.gather = this.#modes.diorama ? gather : null;
-        if (frame?.proxy && this.#modes.diorama && this.#modes.progress === 1 && this.#dioramaNode.object.visible) {
-            this.#dioramaNode.object.visible = false;
-            frame.proxy.object.visible = true;
+        if (frame?.proxy && this.#modes.diorama && this.#modes.progress === 1 && this.#dioramaNode.object.visible !== island) {
+            this.#dioramaNode.object.visible = island;
+            frame.proxy.object.visible = !island;
         }
         if (this.#modes.progress === 0) this.#dioramaNode = null;
+    }
+
+    #unfoldWith(nodes = [], gather, shown) {
+        for (const node of nodes) {
+            node.object.visible = shown;
+            if (node.splats) node.splats.gather = gather;
+            else if ('unfolded' in node) node.unfolded = gather ? Math.max(0, 1 - gather.progress * MODEL_FOLD_RATE) : 1;
+        }
     }
 
     #floorCut(site) {
@@ -726,7 +794,7 @@ export class World extends Group {
             this.#isolated = [];
             return;
         }
-        this.#isolated = [...this.#nodes.values()].filter((node) => node.def.type === 'Turntable' && node.targets.includes(frame.wheel) && node.object.visible).map((node) => node.object);
+        this.#isolated = [...this.#nodes.values()].filter((node) => (node.def.type === 'Turntable' || node.def.type === 'River') && node.targets.includes(frame.wheel) && node.object.visible).map((node) => node.object);
         for (const object of this.#isolated) object.visible = false;
     }
 
@@ -736,6 +804,23 @@ export class World extends Group {
 
     get splats() {
         return [...this.#nodes.values()].filter((node) => node.splats && this.#shown(node)).map((node) => node.splats);
+    }
+
+    get hasCollisionMaps() {
+        return this.#collisionMaps().length > 0;
+    }
+
+    walkableHit(ray) {
+        let nearest = null;
+        for (const node of this.#collisionMaps()) {
+            const hit = node.hit(ray);
+            if (hit && (!nearest || hit.distanceM < nearest.distanceM)) nearest = hit;
+        }
+        return nearest?.walkable ? nearest.point : null;
+    }
+
+    #collisionMaps() {
+        return [...this.#nodes.values()].filter((node) => node.def.type === 'CollisionMap' && node.model && this.#shown(node));
     }
 
     get tilesets() {
@@ -797,7 +882,7 @@ export class World extends Group {
     #loadShown(root) {
         root.object.traverse((o) => {
             const node = this.#nodes.get(o.name);
-            if (node?.object === o && node.load && this.#shown(node)) this.#ensureLoaded(node);
+            if (node?.object === o && node.load && !this.#isUnderSplat(node) && this.#shown(node)) this.#ensureLoaded(node);
         });
     }
 
@@ -947,9 +1032,12 @@ export class World extends Group {
 
     #set(node, { uniforms, durationS = 0, ...props }) {
         if (uniforms && node.uniforms) {
-            this.#tweens = this.#tweens.filter((tween) => tween.node !== node);
+            for (const running of this.#tweens.filter((tween) => tween.node === node)) {
+                for (const key of Object.keys(uniforms)) delete running.to[key];
+            }
+            this.#tweens = this.#tweens.filter((tween) => tween.node !== node || Object.keys(tween.to).length > 0);
             const from = Object.fromEntries(Object.keys(uniforms).map((key) => [key, structuredClone(node.uniforms[key] ?? uniforms[key])]));
-            const tween = { scope:this.#actionScope, node, from, to: uniforms, durationS, elapsedS: 0 };
+            const tween = { scope:this.#actionScope, node, from, to: { ...uniforms }, durationS, elapsedS: 0 };
             this.#tweens.push(tween);
             this.#stepTween(tween, 0);
         }
@@ -1005,11 +1093,12 @@ export class World extends Group {
         this.#fly(node, new OrbitMove({ start, center: this.#bounds(focusNode).center, angleRad: (angleDeg * Math.PI) / 180, durationS: durationS ?? 12 }), null);
     }
 
-    #playOpen(node, { splat, entry, radiusM = 25, wheel, proxy, face = false, keep = false, blinkS = 1 }, durationS = this.#modes.options.durationS) {
+    #playOpen(node, { splat, entry, radiusM = 25, wheel, proxy, with: withIds = [], face = false, keep = false, blinkS = 1 }, durationS = this.#modes.options.durationS) {
         const site = this.#nodes.get(node.target)?.object;
         const splatNode = this.#nodes.get(splat);
         const entryNode = this.#nodes.get(entry);
         const proxyNode = proxy ? this.#nodes.get(proxy) : null;
+        const withNodes = withIds.map((id) => this.#nodes.get(id)).filter(Boolean);
         if (!site || !splatNode?.load || !entryNode || (proxy && !proxyNode)) return this.#warnOnce(`Flight ${node.def.id} opens a node that does not exist`);
         if (this.#isOpen(site, splatNode)) {
             if (keep) return this.#emit(node.def.id, 'ended');
@@ -1024,17 +1113,21 @@ export class World extends Group {
             this.#modes.reset();
         }
         for (const [other, frame] of this.#dioramaFrames) {
-            if (other === splatNode || !frame.proxy) continue;
+            if (other === splatNode) continue;
+            this.#unfoldWith(frame.with, null, false);
+            frame.with = [];
+            if (!frame.proxy) continue;
             if (frame.proxy.splats) frame.proxy.splats.gather = null;
             this.#dioramaFrames.delete(other);
         }
         for (const other of this.#nodes.values()) {
             const loaded = other.def.type === 'GaussianSplat' && !other.props.preload && (other.splats || other.loading);
-            if (loaded && other !== splatNode && !this.#preloads.has(other)) other.unload();
+            if (loaded && other !== splatNode && other.props.under !== splatNode.def.id && !withNodes.includes(other) && !this.#preloads.has(other)) other.unload();
         }
         this.#ensureLoaded(splatNode);
+        for (const other of withNodes) if (other.load) this.#ensureLoaded(other);
         this.#endLoading();
-        this.#pendingOpen = { scope:this.#actionScope, node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
+        this.#pendingOpen = { scope:this.#actionScope, node, durationS, site, splatNode, entryNode, proxyNode, withNodes, radiusM, face, wheelNode: this.#nodes.get(wheel) ?? null };
     }
 
     #isOpen(site, splatNode) {
@@ -1086,7 +1179,7 @@ export class World extends Group {
             const site = this.#nodes.get(want.turnTo)?.object;
             const wheel = this.#dioramaFrames.get(this.#dioramaNode)?.wheel;
             const slot = site && (this.#slots.get(site)?.position ?? site.position);
-            if (wheel && slot) this.#transform(wheel, { quaternion: new Quaternion().setFromAxisAngle(UP, -Math.atan2(slot.x, slot.z)).toArray(), durationS: 3 });
+            if (wheel && slot) this.#transform(wheel, { ...this.#frontOf(wheel, slot), durationS: 3 });
         }
         if (this.flipped !== want.flipped) {
             if (this.canFlip) this.flip();
@@ -1103,7 +1196,7 @@ export class World extends Group {
     #stepPendingOpen(camera) {
         const pending = this.#pendingOpen;
         if (!pending) return;
-        const { node, durationS, site, splatNode, entryNode, proxyNode, radiusM, face, wheelNode } = pending;
+        const { node, durationS, site, splatNode, entryNode, proxyNode, withNodes, radiusM, face, wheelNode } = pending;
         if (!splatNode.splats?.ready) {
             this.#ensureLoaded(splatNode);
             this.#showLoading(proxyNode ?? splatNode, camera);
@@ -1119,7 +1212,7 @@ export class World extends Group {
             other.scale.copy(slot.scale);
         }
         if (!this.#slots.has(site)) this.#slots.set(site, { position: site.position.clone(), scale: site.scale.clone() });
-        this.#openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode }, durationS);
+        this.#openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode, withNodes }, durationS);
     }
 
     #showLoading(shownNode, camera) {
@@ -1155,7 +1248,7 @@ export class World extends Group {
         if (proxyNode.splats) proxyNode.splats.gather = null;
     }
 
-    #openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode }, durationS) {
+    #openSite(node, { site, splatNode, entryNode, radiusM, face, wheelNode, proxyNode, withNodes }, durationS) {
         this.#ctx.camera.updateMatrixWorld(true);
         this.#siteAt(site, entryNode, face, true);
         const scale = site.scale.toArray();
@@ -1171,7 +1264,7 @@ export class World extends Group {
         );
         const flight = this.#flights.at(-1);
         flight.open = { progress: readCurveV1(node.props.flightCurve), splats: splatNode.splats, site, from: site.getWorldPosition(new Vector3()), radiusM };
-        this.#dioramaFrames.set(splatNode, { site, radiusM, wheel: wheelNode, proxy: proxyNode });
+        this.#dioramaFrames.set(splatNode, { site, radiusM, wheel: wheelNode, proxy: proxyNode, with: withNodes });
         this.#stepFlight(flight, 0);
     }
 

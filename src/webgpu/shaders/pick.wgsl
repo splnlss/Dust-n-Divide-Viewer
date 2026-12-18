@@ -8,8 +8,11 @@ struct Pick {
   count: u32,
   width: f32,
   minAlpha: f32,
-  pad: f32,
+  scene: u32,
 }
+
+const SCENE_SHIFT = 28u;
+const SPLAT_MASK = 0x0fffffffu;
 
 struct SplatA { pos: vec3f, color: u32 }
 
@@ -22,7 +25,9 @@ struct SplatA { pos: vec3f, color: u32 }
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= P.count) { return; }
-  let a = A[activeIds[i]];
+  let id = activeIds[i];
+  if ((id >> SCENE_SHIFT) != P.scene) { return; }
+  let a = A[id & SPLAT_MASK];
   if (unpack4x8unorm(a.color).a < P.minAlpha) { return; }
   let w = (P.model * vec4f(a.pos, 1.0)).xyz;
   let d = w.xz - P.start.xz;
