@@ -56,6 +56,8 @@ const TURNTABLE_GRAB_DEG = 3;
 const TURNTABLE_AXIS = new Vector3(0, 1, 0);
 const RIVER_STOP_M_PER_S_SHARE = 0.002;
 const RIVER_SETTLED_SHARE = 0.0005;
+const RIVER_UNFOLDING_FROM_SCALE = 0.25;
+const RIVER_UNFOLDED_AT_SCALE = 0.75;
 const RIVER_GRAB_SHARE = 0.25;
 const RIVER_NEAR_LEADS = 1.5;
 const RIVER_DUST_HOVER_WIDTHS = 0.6;
@@ -1085,10 +1087,12 @@ class RiverNode extends NodeBase {
                 stop.target.visible = clear > 0;
                 continue;
             }
+            const unfolded = Math.min(Math.max((stop.object.matrixWorld.getMaxScaleOnAxis() - RIVER_UNFOLDING_FROM_SCALE) / (RIVER_UNFOLDED_AT_SCALE - RIVER_UNFOLDING_FROM_SCALE), 0), 1);
+            const shown = Math.max(clear, unfolded);
             stop.object.traverse((o) => {
                 if (!(o instanceof GaussianSplats)) return;
-                o.dim = clear * clear;
-                o.visible = clear > 0;
+                o.dim = shown * shown;
+                o.visible = shown > 0;
             });
         }
     }
