@@ -41,6 +41,8 @@ import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
+import { makeWater } from '../three/waterSurface.js';
+import { WATERLINE_REACHES } from '../three/waterline.js';
 import { RiverStrip, riverOffset } from '../three/RiverStrip.js';
 
 const notDrawnYet = new Set(['Light', 'WalkableSurface']);
@@ -65,7 +67,7 @@ const SOUND_DRIFT_S = 0.15;
 const AUDIO_REF_DISTANCE_M = 1.5;
 const POOL_PER_BUDGET = 2;
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
-const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'snowcover', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade'];
+const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'snowcover', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade', 'waterline'];
 
 // Move only a loaded payload between actor roots. The actor transforms,
 // authored children, rules and callbacks continue to belong to their World.
@@ -152,10 +154,10 @@ class SplatNode extends NodeBase {
         if (!source.splats) return;
         const splats = source.splats;
         const state = {};
-        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','dim','focus','fog','gather','budget','finestLod']) {
+        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','dim','focus','fog','gather','waterlines','budget','finestLod']) {
             state[key] = splats[key];
         }
-        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather']) splats[field] = null;
+        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather','waterlines']) splats[field] = null;
         splats.glow = 1;
         const release = borrowObject(this, source, 'splats', () => Object.assign(splats, state));
         this.borrowed = true;
@@ -452,6 +454,10 @@ class EffectNode extends NodeBase {
             } else if (effect === 'nearfade' && splats) {
                 const fadeM = (u.fadeM ?? 0) * scale;
                 splats.nearFade = fadeM > 0 && !(this.ctx.dioramaShare > 0) ? { clearM: (u.clearM ?? 0) * scale, fadeM } : null;
+            } else if (effect === 'waterline' && splats) {
+                splats.waterlines ??= new Map();
+                splats.waterlines.set(this.def.id, { matrix: this.object.matrixWorld, depthM: u.depthM ?? 0.12 });
+                if (splats.waterlines.size > WATERLINE_REACHES) this.ctx.warnOnce(`Only ${WATERLINE_REACHES} waterlines are drawn on ${id}`);
             } else if (effect === 'disperse' && splats) {
                 const progress = u.progress ?? 0;
                 const gravity = u.gravity ?? 9.8;
@@ -1215,6 +1221,11 @@ class ModelNode extends NodeBase {
         const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
         const gltf = await loader.loadAsync(this.ctx.assetUrl(this.props.src));
         if (this.disposed) return;
+        if (this.props.water) {
+            const { panorama } = this.props.water;
+            await makeWater(gltf.scene, { ...this.props.water, panorama: panorama && this.ctx.assetUrl(panorama) });
+            if (this.disposed) return;
+        }
         this.model = gltf.scene;
         if (this.props.look === 'dark') darken(this.model);
         if (this.props.look === 'black') blacken(this.model);

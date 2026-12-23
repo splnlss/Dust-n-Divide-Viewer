@@ -201,7 +201,9 @@ position, rotation and scale are the ellipsoid's centre, orientation and radii, 
 uniforms are `amount`, `feather`, `outsideOpacity`, `outsideDust`, `everywhere`, `driftShare`, `driftOpacity` and
 `windMps`; it fades out in diorama
 mode. A `nearfade` `ShaderEffect` (uniforms `clearM`, `fadeM`, in the effect node's units) clears the splats around the camera,
-outside diorama mode. A `transform` action can take `keys`, a list of `{ atS, position, quaternion, scale }`, instead of
+outside diorama mode. A `waterline` `ShaderEffect` (uniform `depthM`, 0.12) fades out the splats under a water surface, gone `depthM` below it, so the
+surface doesn't cut them along straight lines: its node lies on the water and its scale holds half the reach's length (x) and half its
+width (z), with y 1; tilt it to follow a falling level. A splat takes up to two reaches. A `transform` action can take `keys`, a list of `{ atS, position, quaternion, scale }`, instead of
 one end pose, to follow a path. A story point with `space = { floorY, gridScale }` gives it the diorama look: `world.spaceShare` blends the app's
 sky to dark space and in the dot grid, `world.floor` says where the grid lies (`y` is null without `floorY`, for the
 viewer's own floor) and how much to scale it, and tilesets fade into that background instead of the scene's sky. A `Flight` with `open = { splat, entry, radiusM }` and `target` set to the splat's group unfolds a splat shown
@@ -228,7 +230,10 @@ its `placeholder` text. Either way it is hidden in diorama mode. With `audio` it
 within 0.15 s of the video; it fires `ended` when a video that doesn't loop finishes, and `resume` plays it again only if
 it was playing when last stopped. `squash` (0.35) scales its depth about the pack's pivot (1 keeps the measured depth).
 A `Model` loads a `.glb` (meshopt-compressed ones too); `look: "dark"` repaints every surface in dark earth tones by its
-brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `backdrop: true` always draws it behind every other node, for far scenery such as mountains. A `CollisionMap` loads a `.glb` that is never drawn in a playthrough and drawn as a wireframe while authoring; `World.walkableHit(ray)` gives the point on its mesh named `ground`, or nothing when another of its meshes is hit first. `Audio` streams `src` from the first `play`: with
+brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `backdrop: true` always draws it behind every other node, for far scenery such as mountains. `water` turns a mesh into flowing
+water (`src/three/waterSurface.js`), drawn before the splats so the banks stay in front of it: the mesh lies level, 1 unit to a metre, and carries `_BANK`, each vertex's metres in from the water's edge.
+Its settings are `deep` and `shallows` (sRGB colours), `clear` (how solid the water is at its very edge), `flowMps` (x, z in the mesh's frame), `wind`, `reflection`, `panorama` (an equirect picture to
+reflect) and `panoramaBlur`, `caustics`, `stones`, and `bankOffsetM`, added to `_BANK` where the water stands higher than the mesh was made for. A `CollisionMap` loads a `.glb` that is never drawn in a playthrough and drawn as a wireframe while authoring; `World.walkableHit(ray)` gives the point on its mesh named `ground`, or nothing when another of its meshes is hit first. `Audio` streams `src` from the first `play`: with
 `placement: "camera"` it is heard as is, otherwise from the node, `refDistanceM` and `rolloff` setting how it fades with
 distance; `pause` holds its place, `resume` plays it again only if it was playing when last paused, `stop` rewinds it (once it has ended, only after `stop` does `play` start it again), it fires `ended` when done, and `volume` and `loop` apply.
 A `VideoPlane` is the same with a picture: a flat screen `widthM` wide (and `heightM`, or the video's aspect) showing

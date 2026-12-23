@@ -7,18 +7,21 @@ import { RangeAllocator } from '../scene/RangeAllocator.js';
 import { SCENE_SHIFT, SCENE_SLOTS, SplatRenderer } from '../webgpu/SplatRenderer.js';
 import { standalone } from '../platform.js';
 import { enableWebGpuHelp } from '../webgpuHelp.js';
+import { WATERLINE_REACHES, WATERLINE_WGSL, clearWaterline, writeWaterline } from './waterline.js';
 import { GATHER_TURN_WGSL, GATHER_WGSL } from '../webgpu/gather.js';
 
 const RELEASE_SHARE = 0.65;
 const gatherTurnFn = wgslFn(GATHER_TURN_WGSL);
 const gatherFn = wgslFn(GATHER_WGSL, [gatherTurnFn]);
+const submergedFn = wgslFn(WATERLINE_WGSL);
 const DUST_COLOR = [0.66, 0.56, 0.44];
 const FIRST_POOL_SPLATS = 1 << 20;
 const FIRST_POOL_DRAWN = 1 << 19;
 const POOL_GROWTH = 1.5;
 const SPLAT_MASK = 2 ** SCENE_SHIFT - 1;
-const TABLE_ROWS = 32;
-const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30 };
+const TABLE_ROWS = 40;
+const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30, waterAlongA: 31, waterAboveA: 32, waterAcrossA: 33, waterAlongB: 34, waterAboveB: 35, waterAcrossB: 36 };
+const WATER_ROWS = ['A', 'B'].map((reach) => [`waterAlong${reach}`, `waterAbove${reach}`, `waterAcross${reach}`]);
 const ROW_DEFAULTS = { revealIn: [0, 0, 0, 1e9], vignetteIn: [0, 0, 0, 1e9], buildUp: [0, 1, 0, 1], buildSide: [1, 0, 0, 1], scatterDown: [0, -1, 0, 1], grade: [1, 1, 1, 1], focusOutside: [1, 0, 0, 0], gatherFrom: [0, 0, 0, 1], gatherTo: [0, 0, 0, 1], gatherCut: [0, 0, 0, -1] };
 const VECTOR_ROWS = Object.keys(ROW).filter((name) => name !== 'model' && name !== 'focus');
 
@@ -57,7 +60,7 @@ export async function createWebGPURenderer(parameters = {}) {
 const splatVertex = (maxR2, alphaCut) =>
     wgslFn(
         `
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f, waterAlongA: vec4f, waterAboveA: vec4f, waterAcrossA: vec4f, waterAlongB: vec4f, waterAboveB: vec4f, waterAcrossB: vec4f) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -144,6 +147,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let toVignette = distance(a.xyz, vignetteIn.xyz) + (jitter - 0.5) * soft.y;
   col.a *= grow * (1.0 - smoothstep(vignetteIn.w, vignetteIn.w + max(soft.y, 1e-4), toVignette));
   col.a *= focusAlpha;
+  col.a *= (1.0 - submerged(a.xyz, waterAlongA, waterAboveA, waterAcrossA)) * (1.0 - submerged(a.xyz, waterAlongB, waterAboveB, waterAcrossB));
   if (soft.w > 0.0) { col.a *= smoothstep(soft.z, soft.z + soft.w, length(vp) + (jitter - 0.5) * soft.w); }
   if (col.a < ALPHA_CUT) { return culled; }
   let c0 = unpack2x16float(b.x);
@@ -200,7 +204,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
   return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(shown, col.a), vec4f(0.0));
 }`,
-        [gatherFn, gatherTurnFn],
+        [gatherFn, gatherTurnFn, submergedFn],
     );
 
 const splatFragment = (maxR2, alphaCut) =>
@@ -610,6 +614,7 @@ export class GaussianSplats extends Object3D {
     focus = null;
     fog = null;
     gather = null;
+    waterlines = null;
 
     constructor(renderer, options = {}) {
         super();
@@ -755,6 +760,7 @@ export class GaussianSplats extends Object3D {
             this.#row('focusOutside').set(f.outsideDust ?? 1, f.everywhere ?? 0, 0, 0);
         }
         this.#updateGather(invModel, worldScale);
+        this.#updateWaterlines();
         const fog = this.fog;
         this.#row('fogColor').w = fog ? 1 : 0;
         if (fog) {
@@ -774,6 +780,15 @@ export class GaussianSplats extends Object3D {
         }
         soft.z = this.nearFade?.clearM ?? 0;
         soft.w = this.nearFade?.fadeM ?? 0;
+    }
+
+    #updateWaterlines() {
+        const waterlines = [...(this.waterlines?.values() ?? [])];
+        for (let i = 0; i < WATERLINE_REACHES; i++) {
+            const rows = WATER_ROWS[i].map((name) => this.#row(name));
+            if (waterlines[i]) writeWaterline(waterlines[i], this.matrixWorld, ...rows);
+            else clearWaterline(...rows);
+        }
     }
 
     #updateGather(invModel, worldScale) {
