@@ -72,6 +72,8 @@ export class XRNavigation {
         this.placed = false;
         this.aiming.clear();
         if (this.opts.teleport !== false) {
+            // Hits are local to the old space. Discard them without re-placing the rig.
+            this.renderer.xr.getReferenceSpace()?.addEventListener('reset', () => this.aiming.clear());
             session.addEventListener('selectstart', (e) => this.aiming.set(e.inputSource, { hit: null, release: false }));
             session.addEventListener('selectend', (e) => {
                 const aim = this.aiming.get(e.inputSource);

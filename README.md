@@ -56,10 +56,10 @@ const point = await splats.hitTest(raycaster.ray);
 For VR, `three/navigation.js` has `XRNavigation`, which moves a camera rig with the controllers,
 and `applyFlyControls` for the desktop camera. `src/main.js` uses both.
 
-With a local-floor reference space, pass `startFloorY` to `XRNavigation` to anchor the rig at that world height.
+With a local-floor reference space, pass a numeric `startFloorY` to `XRNavigation` to anchor the rig at that world height.
 The tracked head supplies the vertical offset and `startPosition` supplies X and Z. Without a starting floor,
 all three coordinates target the head. Set `placed = false` for a new arrival. Recentring leaves the current floor in place.
-For sites moved by an opening Flight, `World` accepts `options.entryEyeHeight` in metres above the visitor floor.
+For sites moved by an opening Flight, `World` accepts a numeric `options.entryEyeHeight` in metres above the visitor floor.
 Omit it to align the site entry directly with the camera. `options.eyeHeight` estimates the floor from a desktop camera.
 
 `budget` and `finestLod` can be changed while it runs: `finestLod` is the finest LOD level loaded (0 is full detail), so a small
