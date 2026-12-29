@@ -1139,7 +1139,10 @@ export class World extends Group {
     #siteAt(site, entryNode, face, commit) {
         this.updateMatrixWorld(true);
         const before = { position: site.position.clone(), quaternion: site.quaternion.clone(), scale: site.scale.clone() };
-        const eye = this.#ctx.camera.getWorldPosition(new Vector3());
+        const anchor = this.#ctx.camera.getWorldPosition(new Vector3());
+        // An opening moves the site, so align its stored entry to the floor even when the visitor sits.
+        const { entryEyeHeight } = this.#ctx.options;
+        if (entryEyeHeight !== undefined) anchor.y = this.#visitor().origin.y + entryEyeHeight;
         site.scale.setScalar(1 / site.parent.matrixWorld.getMaxScaleOnAxis());
         if (face) {
             const forward = new Vector3(0, 0, -1).applyQuaternion(entryNode.object.getWorldQuaternion(new Quaternion()));
@@ -1149,7 +1152,7 @@ export class World extends Group {
         }
         site.updateMatrixWorld(true);
         const entryInSite = site.worldToLocal(entryNode.object.getWorldPosition(new Vector3()));
-        const siteWorld = eye.sub(entryInSite.applyQuaternion(site.getWorldQuaternion(new Quaternion())));
+        const siteWorld = anchor.sub(entryInSite.applyQuaternion(site.getWorldQuaternion(new Quaternion())));
         site.position.copy(site.parent.worldToLocal(siteWorld));
         const end = { position: site.position.clone(), quaternion: site.quaternion.clone() };
         if (!commit) {

@@ -95,6 +95,9 @@ export class XRNavigation {
             this.placed = true;
             this.rig.rotation.set(0, this.opts.startYaw, 0);
             this.setOriginForHead(head, this.opts.startPosition);
+            // A local-floor reset changes tracked poses, not the current rig floor.
+            // Only a fresh placement should apply the starting floor.
+            if (this.opts.startFloorY !== undefined) this.rig.position.y = this.opts.startFloorY;
         }
         this.locomotion(dt, head, pose.transform.orientation);
         this.teleport(frame, space, head);
