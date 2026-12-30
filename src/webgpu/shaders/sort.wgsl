@@ -24,7 +24,6 @@ struct Frame {
 
 const INVALID = 0xffffffffu;
 const SCENE_SHIFT = 28u;
-const SPLAT_MASK = 0x0fffffffu;
 
 #if STAGE == 0
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -38,7 +37,8 @@ fn key(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= F.numActive) { return; }
   let id = activeIds[i];
-  let a = A[id & SPLAT_MASK];
+  // Quest 3's driver reads zeros when an index is masked with &, extractBits works
+  let a = A[extractBits(id, 0u, SCENE_SHIFT)];
   if (unpack4x8unorm(a.color).a < F.minOpacity) {
     keys[i] = INVALID;
     return;

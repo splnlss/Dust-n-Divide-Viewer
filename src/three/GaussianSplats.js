@@ -16,7 +16,8 @@ const DUST_COLOR = [0.66, 0.56, 0.44];
 const FIRST_POOL_SPLATS = 1 << 20;
 const FIRST_POOL_DRAWN = 1 << 19;
 const POOL_GROWTH = 1.5;
-const SPLAT_MASK = 2 ** SCENE_SHIFT - 1;
+// Quest 3's driver reads zeros when an index is masked with &, extractBits works
+const splatIndexFn = wgslFn(`fn splatIndex(tagged: u32) -> u32 { return extractBits(tagged, 0u, ${SCENE_SHIFT}u); }`);
 const TABLE_ROWS = 32;
 const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30 };
 const ROW_DEFAULTS = { revealIn: [0, 0, 0, 1e9], vignetteIn: [0, 0, 0, 1e9], buildUp: [0, 1, 0, 1], buildSide: [1, 0, 0, 1], scatterDown: [0, -1, 0, 1], grade: [1, 1, 1, 1], focusOutside: [1, 0, 0, 0], gatherFrom: [0, 0, 0, 1], gatherTo: [0, 0, 0, 1], gatherCut: [0, 0, 0, -1] };
@@ -404,7 +405,7 @@ class SplatPool {
         );
         const maxR2 = renderer.maxSigma * renderer.maxSigma;
         const tagged = order.element(vertexIndex.shiftRight(2));
-        const id = tagged.bitAnd(uint(SPLAT_MASK));
+        const id = splatIndexFn({ tagged });
         const firstRow = tagged.shiftRight(uint(SCENE_SHIFT)).mul(uint(TABLE_ROWS));
         const row = (name, column = 0) => this.#tableNode.element(firstRow.add(uint(ROW[name] + column)));
         const matrix = (name) => mat4Node(row(name, 0), row(name, 1), row(name, 2), row(name, 3));
