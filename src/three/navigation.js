@@ -72,6 +72,8 @@ export class XRNavigation {
         this.placed = false;
         this.aiming.clear();
         if (this.opts.teleport !== false) {
+            // Hits are local to the old space. Discard them without re-placing the rig.
+            this.renderer.xr.getReferenceSpace()?.addEventListener('reset', () => this.aiming.clear());
             session.addEventListener('selectstart', (e) => this.aiming.set(e.inputSource, { hit: null, release: false }));
             session.addEventListener('selectend', (e) => {
                 const aim = this.aiming.get(e.inputSource);
@@ -95,6 +97,9 @@ export class XRNavigation {
             this.placed = true;
             this.rig.rotation.set(0, this.opts.startYaw, 0);
             this.setOriginForHead(head, this.opts.startPosition);
+            // A local-floor reset changes tracked poses, not the current rig floor.
+            // Only a fresh placement should apply the starting floor.
+            if (this.opts.startFloorY !== undefined) this.rig.position.y = this.opts.startFloorY;
         }
         this.locomotion(dt, head, pose.transform.orientation);
         this.teleport(frame, space, head);
