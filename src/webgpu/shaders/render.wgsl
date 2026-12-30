@@ -50,7 +50,8 @@ fn vs(@builtin(vertex_index) vidx: u32) -> VOut {
   var out: VOut;
   out.pos = vec4f(0.0, 0.0, 2.0, 1.0);
 
-  let id = order[ii] & 0x0fffffffu;
+  // Quest 3's driver reads zeros when an index is masked with &, extractBits works
+  let id = extractBits(order[ii], 0u, 28u);
   let a = A[id];
   var pos = a.pos;
   var dotWeight = 0.0;
