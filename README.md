@@ -229,8 +229,26 @@ than `tearM` (0.08) or fall outside the matte are dropped. The node's origin is 
 its `placeholder` text. Either way it is hidden in diorama mode. With `audio` it plays that sound from the node, kept
 within 0.15 s of the video; it fires `ended` when a video that doesn't loop finishes, and `resume` plays it again only if
 it was playing when last stopped. `squash` (0.35) scales its depth about the pack's pivot (1 keeps the measured depth).
+A `PointSequence` plays baked figures (animals, people) as splats, sorted with the scan they stand in
+(`src/three/PointFigures.js`). Each figure is a point sequence from the dust-divide repo: a `.json` header beside a `.bin`
+of positions per frame and one colour per point. `loops` lists sequences already placed in the world, all playing in
+phase; `paths` names a path file that moves, turns and scales each of its figures per frame and picks its clip, with the
+clips read from the folder `clips`; `placements` names a file of figures that stay in place (position, turn, scale, start
+time), each looping the clip beside that file and throwing water drops and a ring at every `splash` event of the clip. `unitM` is the length of one unit of the placed sequences in metres (7.5 for the flip
+world). With `on` set to a `GaussianSplat` the figures share that splat's place, show only while it shows, load when it
+has loaded and follow it into its diorama and flip; without `on` they stand at the node. `speed` (1) scales the clock and
+`playing: false` holds it.
+`Sprinklers` is an irrigation arm's water (`src/three/Sprinklers.js`): `count` nozzles `spacingM` apart along the node's x axis, hanging over the
+ground profile `groundM` ([along, height] pairs), each opening when the water reaches it (`startsS`, `waterMps`), with an optional end `gun`. The drops are splats moved in a compute pass, dense
+near `viewerAtM` and thinned away from it, and soft cards of `mist` stand in for the far ones. Its uniform `timeS` is the clock: `set` it to 35 over 35 s to play 35 seconds. A `grow` `ShaderEffect` makes a crop
+splat grow out of the ground plane it lies on: `water` names the `Sprinklers` whose clock it follows, `growS` the seconds it grows between (or `set` the water's uniform `grown`, 0 to 1, to hold or grow the crop apart from the clock), `stage` how grown the scan itself is (0 to 1), `arrives` and `leaves` when it takes over from
+another stage or hands over, spreading `spreadM` outwards from the node, and `soil: false` hides the scan's own bare soil. A `sway` `ShaderEffect` moves plants in the scene's wind: the node stands on
+their ground and its scale holds half the region's width and depth and the height of the tallest plant, higher splats swing more, and only green ones move unless `leavesOnly` is false (uniforms `amount`, `leanPerM` 0.044 at 4 m/s, `windMps`). A `brush`
+`ShaderEffect` (uniform `amount`) cuts each splat into a dry brush stroke; it opens small holes where a scan is thin.
 A `Model` loads a `.glb` (meshopt-compressed ones too); `look: "dark"` repaints every surface in dark earth tones by its
-brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `backdrop: true` always draws it behind every other node, for far scenery such as mountains. `water` turns a mesh into flowing
+brightness and makes glass nearly clear; `look: "black"` makes every surface unlit black, with glass a faint see-through black. It is hidden in diorama mode. `backdrop: true` always draws it behind every other node, for far scenery such as mountains. `look: "unlit"` shows the file's own colours without lights, times `brightness`, with `haze` (`nearM`, `farM`, `strength`, `color`) fading it into the horizon. `field` makes a mesh the ground under a growing crop:
+bare `soil` (a picture) turning into the mesh's own green over `growS`, darker where the `Sprinklers` named by `water` has wetted it, with an optional baked `shadow` (`src`, `alongM`, `acrossM` in the arm's frame). `mirrors` (`src`, `eyeM`) plays a video baked for the viewer's eye on a
+truck's mirror glass (`src/three/mirrors.js`), with `play`, `pause`, `resume` and `stop`. `water` turns a mesh into flowing
 water (`src/three/waterSurface.js`), drawn before the splats so the banks stay in front of it: the mesh lies level, 1 unit to a metre, and carries `_BANK`, each vertex's metres in from the water's edge.
 Its settings are `deep` and `shallows` (sRGB colours), `clear` (how solid the water is at its very edge), `flowMps` (x, z in the mesh's frame), `wind`, `reflection`, `panorama` (an equirect picture to
 reflect) and `panoramaBlur`, `caustics`, `stones`, and `bankOffsetM`, added to `_BANK` where the water stands higher than the mesh was made for. A `CollisionMap` loads a `.glb` that is never drawn in a playthrough and drawn as a wireframe while authoring; `World.walkableHit(ray)` gives the point on its mesh named `ground`, or nothing when another of its meshes is hit first. `Audio` streams `src` from the first `play`: with

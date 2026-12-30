@@ -37,6 +37,12 @@ import { TITLE_ASPECT, TITLE_HEIGHT_EM, labelSprite, labelTexture, placeholderTe
 import { DustSmudge } from '../three/DustSmudge.js';
 import { VideoFrames } from '../three/VideoFrames.js';
 import { VideoRelief } from '../three/VideoRelief.js';
+import { PointFigures } from '../three/PointFigures.js';
+import { Sprinklers } from '../three/Sprinklers.js';
+import { FieldGround } from '../three/fieldGround.js';
+import { Mirrors } from '../three/mirrors.js';
+import { makeUnlit } from '../three/unlit.js';
+import { growthGone } from '../three/growth.js';
 import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
 import { LineReveal } from '../transitions/LineReveal.js';
@@ -66,8 +72,10 @@ const RIVER_DUST_HOVER_WIDTHS = 0.6;
 const SOUND_DRIFT_S = 0.15;
 const AUDIO_REF_DISTANCE_M = 1.5;
 const POOL_PER_BUDGET = 2;
+const FIGURE_LOAD_RETRY_MS = 3000;
+const FIGURE_LOOKS_FROM_HOST = ['reveal', 'vignette', 'nearFade', 'grade', 'glow', 'dim', 'fog', 'gather'];
 const withSceneWind = (windMps, ctx) => windMps.map((mps, i) => mps + ctx.windMps[i]);
-const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'snowcover', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade', 'waterline'];
+const DRAWN_EFFECTS = ['emerge', 'sunrise', 'rivers', 'snowcover', 'sculpt', 'reveal', 'dissolve', 'fade', 'vignette', 'disperse', 'grade', 'overlay', 'screen', 'draw', 'focus', 'nearfade', 'waterline', 'grow', 'sway', 'brush'];
 
 // Move only a loaded payload between actor roots. The actor transforms,
 // authored children, rules and callbacks continue to belong to their World.
@@ -154,11 +162,12 @@ class SplatNode extends NodeBase {
         if (!source.splats) return;
         const splats = source.splats;
         const state = {};
-        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','dim','focus','fog','gather','waterlines','budget','finestLod']) {
+        for (const key of ['reveal','vignette','nearFade','materialize','disperse','grade','glow','dim','focus','fog','gather','waterlines','growth','wetting','sway','brush','budget','finestLod']) {
             state[key] = splats[key];
         }
-        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather','waterlines']) splats[field] = null;
+        for (const field of ['reveal','vignette','nearFade','materialize','disperse','grade','focus','fog','gather','waterlines','growth','wetting','sway']) splats[field] = null;
         splats.glow = 1;
+        splats.brush = 0;
         const release = borrowObject(this, source, 'splats', () => Object.assign(splats, state));
         this.borrowed = true;
         this.apply();
@@ -220,6 +229,92 @@ class SplatNode extends NodeBase {
         super.dispose();
         this.splats?.dispose();
         this.splats = null;
+    }
+}
+
+function growthAmount({ water, growS: [fromS, toS] = [0, 1] }, uniforms, nodeById) {
+    const { timeS, grown } = nodeById(water)?.uniforms ?? {};
+    return uniforms?.amount ?? grown ?? (timeS === undefined ? 1 : (timeS - fromS) / (toS - fromS));
+}
+
+class SprinklersNode extends NodeBase {
+    sprinklers = null;
+    unfolded = 1;
+
+    constructor(def, ctx) {
+        super(def, ctx);
+        this.uniforms = { timeS: 0, ...this.props.uniforms };
+    }
+
+    async load() {
+        const sprinklers = new Sprinklers(this.ctx.renderer, this.props);
+        await sprinklers.load();
+        if (this.disposed) return sprinklers.dispose();
+        this.object.add(sprinklers);
+        this.sprinklers = sprinklers;
+    }
+
+    render(nodeById, shown) {
+        if (!this.sprinklers) return;
+        this.sprinklers.visible = this.unfolded >= 1 && !(this.ctx.dioramaShare > 0);
+        if (this.sprinklers.visible && shown(this)) this.sprinklers.play(this.uniforms.timeS, this.ctx.windMps);
+    }
+
+    dispose() {
+        super.dispose();
+        this.sprinklers?.removeFromParent();
+        this.sprinklers?.dispose();
+        this.sprinklers = null;
+    }
+}
+
+class PointSequenceNode extends NodeBase {
+    figures = null;
+    #loading = null;
+    #retryAtMs = 0;
+    #lastMs = performance.now();
+
+    render(nodeById, shown) {
+        const nowMs = performance.now();
+        const dtS = Math.min((nowMs - this.#lastMs) / 1000, 0.1);
+        this.#lastMs = nowMs;
+        const host = this.props.on ? nodeById(this.props.on) : null;
+        const hostSplats = host?.splats ?? null;
+        const wanted = shown(this) && (!this.props.on || (!!hostSplats && shown(host)));
+        if (wanted && !this.figures && !this.#loading && nowMs >= this.#retryAtMs) this.#load();
+        const figures = this.figures;
+        if (!figures) return;
+        const parent = host?.object ?? this.object;
+        if (figures.parent !== parent) parent.add(figures);
+        figures.visible = wanted && (!hostSplats || hostSplats.visible);
+        if (hostSplats) for (const look of FIGURE_LOOKS_FROM_HOST) figures[look] = hostSplats[look];
+        if (figures.visible) figures.step(this.props.playing === false ? 0 : dtS * (this.props.speed ?? 1), this.ctx.windMps);
+    }
+
+    #load() {
+        const p = this.props;
+        const figures = new PointFigures(this.ctx.renderer);
+        figures.rotation.set(0, 0, 0);
+        this.#loading = figures
+            .loadFigures({ loops: (p.loops ?? []).map((src) => this.ctx.assetUrl(src)), paths: p.paths ? this.ctx.assetUrl(p.paths) : null, clips: p.clips ? this.ctx.assetUrl(p.clips) : '', placements: p.placements ? this.ctx.assetUrl(p.placements) : null, unitM: p.unitM ?? 1 })
+            .then(() => {
+                if (this.disposed) return figures.dispose();
+                this.figures = figures;
+            })
+            .catch((err) => {
+                figures.dispose();
+                if (this.disposed) return;
+                console.warn(`Could not load ${this.def.id}, retrying:`, err);
+                this.#retryAtMs = performance.now() + FIGURE_LOAD_RETRY_MS;
+            })
+            .finally(() => (this.#loading = null));
+    }
+
+    dispose() {
+        super.dispose();
+        this.figures?.removeFromParent();
+        this.figures?.dispose();
+        this.figures = null;
     }
 }
 
@@ -458,6 +553,17 @@ class EffectNode extends NodeBase {
                 splats.waterlines ??= new Map();
                 splats.waterlines.set(this.def.id, { matrix: this.object.matrixWorld, depthM: u.depthM ?? 0.12 });
                 if (splats.waterlines.size > WATERLINE_REACHES) this.ctx.warnOnce(`Only ${WATERLINE_REACHES} waterlines are drawn on ${id}`);
+            } else if (effect === 'grow' && splats) {
+                const sprinklers = this.props.water ? nodeById(this.props.water)?.sprinklers : null;
+                const { stage = 1, variation = 0.14, arrives, leaves, spreadM = 50, soil = true } = this.props;
+                splats.growth = this.ctx.authoringBase ? null : { matrix: this.object.matrixWorld, amount: growthAmount(this.props, u, nodeById), stage, variation, arrives, leaves, soil, spreadM: spreadM * scale };
+                splats.wetting = sprinklers?.wetting ?? null;
+                splats.gone = !!splats.growth && growthGone(splats.growth);
+            } else if (effect === 'brush' && splats) {
+                splats.brush = u.amount ?? 1;
+            } else if (effect === 'sway' && splats) {
+                const amount = u.amount ?? 1;
+                splats.sway = amount > 0 ? { matrix: this.object.matrixWorld, windMps: withSceneWind(u.windMps ?? [0, 0, 0], this.ctx), leanPerM: u.leanPerM ?? 0.044, amount, leavesOnly: this.props.leavesOnly === false ? 0 : 1, timeS: performance.now() / 1000 } : null;
             } else if (effect === 'disperse' && splats) {
                 const progress = u.progress ?? 0;
                 const gravity = u.gravity ?? 9.8;
@@ -1208,6 +1314,10 @@ class ModelNode extends NodeBase {
     unfolded = 1;
     #solid = new Map();
     #drawnUnfolded = 1;
+    #field = null;
+    #mirrors = null;
+    #mirrorsPlaying = false;
+    #mirrorsHeld = false;
 
     get hasLoanableAsset() { return !!this.model; }
 
@@ -1226,15 +1336,64 @@ class ModelNode extends NodeBase {
             await makeWater(gltf.scene, { ...this.props.water, panorama: panorama && this.ctx.assetUrl(panorama) });
             if (this.disposed) return;
         }
+        if (this.props.field) {
+            const { soil, shadow } = this.props.field;
+            this.#field = await FieldGround.create(gltf.scene, { ...this.props.field, soil: soil && this.ctx.assetUrl(soil), shadow: shadow && { ...shadow, src: this.ctx.assetUrl(shadow.src) } });
+            if (this.disposed) return this.#field.dispose();
+        }
         this.model = gltf.scene;
         if (this.props.look === 'dark') darken(this.model);
         if (this.props.look === 'black') blacken(this.model);
+        if (this.props.look === 'unlit') makeUnlit(this.model, this.props);
+        if (this.props.mirrors) {
+            this.#mirrors = new Mirrors(this.model, { ...this.props.mirrors, src: this.ctx.assetUrl(this.props.mirrors.src) });
+            if (this.#mirrorsPlaying) this.#runMirrors();
+        }
         if (this.props.backdrop) pushBehind(this.model);
         this.object.add(this.model);
     }
 
-    render() {
+    #runMirrors() {
+        this.#mirrors?.video.play().catch((err) => err.name !== 'AbortError' && console.warn(`Could not play ${this.def.id} mirrors:`, err));
+    }
+
+    play() {
+        if (!this.props.mirrors) return this.ctx.warnOnce(`${this.def.id} has nothing to play`);
+        this.#mirrorsPlaying = true;
+        this.#mirrorsHeld = false;
+        if (this.#mirrors) this.#mirrors.video.currentTime = 0;
+        this.#runMirrors();
+    }
+
+    pause() {
+        this.#mirrorsHeld ||= this.#mirrorsPlaying;
+        this.#mirrorsPlaying = false;
+        this.#mirrors?.video.pause();
+    }
+
+    resume() {
+        if (!this.#mirrorsHeld) return;
+        this.#mirrorsHeld = false;
+        this.#mirrorsPlaying = true;
+        this.#runMirrors();
+    }
+
+    stop() {
+        this.pause();
+        this.#mirrorsHeld = false;
+        if (this.#mirrors) this.#mirrors.video.currentTime = 0;
+    }
+
+    dispose() {
+        this.#mirrors?.dispose();
+        this.#field?.dispose();
+        super.dispose();
+    }
+
+    render(nodeById) {
         if (!this.model) return;
+        this.#mirrors?.update();
+        if (this.#field) this.#field.update({ wetting: nodeById(this.props.field.water)?.sprinklers?.wetting, growth: Math.min(Math.max(growthAmount(this.props.field, null, nodeById), 0), 1) });
         this.model.visible = this.unfolded > 0 && (this.unfolded < 1 || !(this.ctx.dioramaShare > 0));
         if (this.unfolded === this.#drawnUnfolded) return;
         this.#drawnUnfolded = this.unfolded;
@@ -1372,6 +1531,8 @@ class PlaceholderNode extends NodeBase {
 
 const TYPES = {
     GaussianSplat: SplatNode,
+    PointSequence: PointSequenceNode,
+    Sprinklers: SprinklersNode,
     Tileset: TilesetNode,
     Hotspot: HotspotNode,
     Annotation: AnnotationNode,

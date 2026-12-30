@@ -3,27 +3,39 @@ import { cameraProjectionMatrix, cameraViewMatrix, mat4 as mat4Node, storage, ui
 import { invert, mat4, transformDir, transformPoint } from '../math.js';
 import { closePly, isPlyName, openPly } from '../scene/ply.js';
 import { SplatScene } from '../scene/SplatScene.js';
+import { PointScene } from '../scene/PointScene.js';
 import { RangeAllocator } from '../scene/RangeAllocator.js';
 import { SCENE_SHIFT, SCENE_SLOTS, SplatRenderer } from '../webgpu/SplatRenderer.js';
 import { standalone } from '../platform.js';
 import { enableWebGpuHelp } from '../webgpuHelp.js';
 import { WATERLINE_REACHES, WATERLINE_WGSL, clearWaterline, writeWaterline } from './waterline.js';
+import { BRUSH_WGSL } from './brush.js';
+import { SWAY_WGSL, writeSway } from './sway.js';
+import { GROWTH_WGSL, WETTING_WGSL, writeGrowth, writeWetting } from './growth.js';
 import { GATHER_TURN_WGSL, GATHER_WGSL } from '../webgpu/gather.js';
 
 const RELEASE_SHARE = 0.65;
 const gatherTurnFn = wgslFn(GATHER_TURN_WGSL);
 const gatherFn = wgslFn(GATHER_WGSL, [gatherTurnFn]);
 const submergedFn = wgslFn(WATERLINE_WGSL);
+const growthFn = wgslFn(GROWTH_WGSL);
+const wettingFn = wgslFn(WETTING_WGSL);
+const swayFn = wgslFn(SWAY_WGSL);
+const brushFn = wgslFn(BRUSH_WGSL);
 const DUST_COLOR = [0.66, 0.56, 0.44];
 const FIRST_POOL_SPLATS = 1 << 20;
 const FIRST_POOL_DRAWN = 1 << 19;
 const POOL_GROWTH = 1.5;
-const SPLAT_MASK = 2 ** SCENE_SHIFT - 1;
-const TABLE_ROWS = 40;
-const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30, waterAlongA: 31, waterAboveA: 32, waterAcrossA: 33, waterAlongB: 34, waterAboveB: 35, waterAcrossB: 36 };
+// Quest 3's driver reads zeros when an index is masked with &, extractBits works
+const splatIndexFn = wgslFn(`fn splatIndex(tagged: u32) -> u32 { return extractBits(tagged, 0u, ${SCENE_SHIFT}u); }`);
+const ROUND_SPLAT_SHAPE = [0x00003c00, 0x3c000000, 0x3c000000];
+const TABLE_ROWS = 49;
+const ROW = { model: 0, revealIn: 4, vignetteIn: 5, soft: 6, build: 7, buildUp: 8, buildSide: 9, buildTimes: 10, scatter: 11, scatterDrift: 12, scatterDown: 13, scatterShape: 14, grade: 15, focus: 16, focusLook: 20, focusDust: 21, focusWind: 22, focusOutside: 23, fogColor: 24, fogRange: 25, gatherFrom: 26, gatherTo: 27, gatherProgress: 28, gatherCut: 29, flags: 30, waterAlongA: 31, waterAboveA: 32, waterAcrossA: 33, waterAlongB: 34, waterAboveB: 35, waterAcrossB: 36, growPlane: 37, growWhen: 38, growSpan: 39, growFrom: 40, wetAlong: 41, wetAcross: 42, wetWater: 43, swayAlong: 44, swayUp: 45, swayAcross: 46, swayWind: 47, swayLook: 48 };
 const WATER_ROWS = ['A', 'B'].map((reach) => [`waterAlong${reach}`, `waterAbove${reach}`, `waterAcross${reach}`]);
+const GROWTH_ROWS = ['growPlane', 'growWhen', 'growSpan', 'growFrom', 'wetAlong', 'wetAcross', 'wetWater'];
+const SWAY_ROWS = ['swayAlong', 'swayUp', 'swayAcross', 'swayWind', 'swayLook'];
 const ROW_DEFAULTS = { revealIn: [0, 0, 0, 1e9], vignetteIn: [0, 0, 0, 1e9], buildUp: [0, 1, 0, 1], buildSide: [1, 0, 0, 1], scatterDown: [0, -1, 0, 1], grade: [1, 1, 1, 1], focusOutside: [1, 0, 0, 0], gatherFrom: [0, 0, 0, 1], gatherTo: [0, 0, 0, 1], gatherCut: [0, 0, 0, -1] };
-const VECTOR_ROWS = Object.keys(ROW).filter((name) => name !== 'model' && name !== 'focus');
+const VECTOR_ROWS = Object.keys(ROW).filter((name) => !['model', 'focus', ...GROWTH_ROWS, ...SWAY_ROWS].includes(name));
 
 const DEFAULTS = {
     budget: standalone ? 1_000_000 : 3_000_000,
@@ -57,10 +69,10 @@ export async function createWebGPURenderer(parameters = {}) {
     return renderer;
 }
 
-const splatVertex = (maxR2, alphaCut) =>
+const splatVertex = (maxR2, alphaCut, { growth, sway, brush }) =>
     wgslFn(
         `
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f, waterAlongA: vec4f, waterAboveA: vec4f, waterAcrossA: vec4f, waterAlongB: vec4f, waterAboveB: vec4f, waterAcrossB: vec4f) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f, waterAlongA: vec4f, waterAboveA: vec4f, waterAcrossA: vec4f, waterAlongB: vec4f, waterAboveB: vec4f, waterAcrossB: vec4f${[...(growth ? GROWTH_ROWS : []), ...(sway ? SWAY_ROWS : [])].map((name) => `, ${name}: vec4f`).join('')}) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -72,6 +84,8 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let maxExtent = params.z;
   let culled = mat4x4f(vec4f(0.0, 0.0, 2.0, 1.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
   let vi = vidx & 3u;
+${growth ? `  let grown = growth(a.xyz, growPlane, growWhen, growSpan, growFrom);
+  if (grown.z <= 0.0) { return culled; }` : ''}
   var center = a.xyz;
   var scatterFade = 1.0;
   if (scatterShape.y > 0.0) {
@@ -86,6 +100,8 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
     scatterFade = 1.0 - smoothstep(0.0, scatterDown.w, since);
     if (scatterFade <= 0.0) { return culled; }
   }
+${growth ? `  if (growWhen.y > 0.0) { center += growPlane.xyz * dot(growPlane, vec4f(a.xyz, 1.0)) * (grown.x - 1.0); }` : ''}
+${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast<u32>(a.w)).rgb, swayAlong, swayUp, swayAcross, swayWind, swayLook)${growth ? ' * min(grown.x, 1.0)' : ''}; }` : ''}
   var inFocus = 1.0;
   var focusAlpha = 1.0;
   var driftSize = 1.0;
@@ -146,7 +162,7 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   let grow = clamp((revealIn.w - toReveal) / max(soft.x, 1e-4), 0.0, 1.0) * appear * scatterFade;
   let toVignette = distance(a.xyz, vignetteIn.xyz) + (jitter - 0.5) * soft.y;
   col.a *= grow * (1.0 - smoothstep(vignetteIn.w, vignetteIn.w + max(soft.y, 1e-4), toVignette));
-  col.a *= focusAlpha;
+  col.a *= focusAlpha${growth ? ' * grown.z' : ''};
   col.a *= (1.0 - submerged(a.xyz, waterAlongA, waterAboveA, waterAcrossA)) * (1.0 - submerged(a.xyz, waterAlongB, waterAboveB, waterAcrossB));
   if (soft.w > 0.0) { col.a *= smoothstep(soft.z, soft.z + soft.w, length(vp) + (jitter - 0.5) * soft.w); }
   if (col.a < ALPHA_CUT) { return culled; }
@@ -159,6 +175,13 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
     let R = mat3x3f(gatherTurn(vec3f(1.0, 0.0, 0.0), gatherProgress, pulled.w), gatherTurn(vec3f(0.0, 1.0, 0.0), gatherProgress, pulled.w), gatherTurn(vec3f(0.0, 0.0, 1.0), gatherProgress, pulled.w));
     S = R * S * transpose(R);
   }
+${growth ? `  if (growWhen.y > 0.0) {
+    let across = grown.y;
+    let upward = min(grown.x, 1.25) * grown.y;
+    let lift = growPlane.xyz;
+    let G = mat3x3f(vec3f(across, 0.0, 0.0) + lift * lift.x * (upward - across), vec3f(0.0, across, 0.0) + lift * lift.y * (upward - across), vec3f(0.0, 0.0, across) + lift * lift.z * (upward - across));
+    S = G * S * G;
+  }` : ''}
   let focal = 0.5 * viewport * vec2f(proj[0].x, proj[1].y);
   let r0 = vec3f(modelView[0].x, modelView[1].x, modelView[2].x);
   let r1 = vec3f(modelView[0].y, modelView[1].y, modelView[2].y);
@@ -196,25 +219,27 @@ fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4
   if (any(abs(clip.xy) > vec2f(clip.w) + max(e1, e2) * pxToClip)) { return culled; }
   let corner = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
   let off = corner.x * e1 * ax + corner.y * e2 * vec2f(-ax.y, ax.x);
+${growth ? `  if (wetWater.z > 0.0) { col = vec4f(col.rgb * mix(vec3f(1.0), vec3f(0.58, 0.6, 0.64), wetting(a.xyz, wetAlong, wetAcross, wetWater) * select(1.0, grown.w, growWhen.y > 0.0)), col.a); }` : ''}
   let linear = select(pow((col.rgb + 0.055) / 1.055, vec3f(2.4)), col.rgb / 12.92, col.rgb <= vec3f(0.04045)) * grade.rgb * grade.w;
   let dusty = focusDust.rgb * (0.7 + 0.6 * sqrt(dot(linear, vec3f(0.2126, 0.7152, 0.0722))));
   let fogged = select(0.0, clamp((length(vp) - fogRange.x) / max(fogRange.y - fogRange.x, 1e-4), 0.0, 1.0), fogColor.w > 0.5);
   let dustiness = max((1.0 - inFocus) * focusOutside.x, drifting);
   let shown = mix(mix(linear, dusty, dustiness), fogColor.rgb, fogged);
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
-  return mat4x4f(pos, vec4f(corner * r, 0.0, 0.0), vec4f(shown, col.a), vec4f(0.0));
+  return mat4x4f(pos, vec4f(corner * r, ${brush ? 'jitter, flags.y * smoothstep(3.0, 9.0, r * sqrt(l1))' : '0.0, 0.0'}), vec4f(shown, col.a), vec4f(0.0));
 }`,
-        [gatherFn, gatherTurnFn, submergedFn],
+        [gatherFn, gatherTurnFn, submergedFn, ...(growth ? [growthFn, wettingFn] : []), ...(sway ? [swayFn] : [])],
     );
 
-const splatFragment = (maxR2, alphaCut) =>
+const splatFragment = (maxR2, alphaCut, brush) =>
     wgslFn(`
-fn splatFragment(q: vec2f, color: vec4f) -> vec4f {
+fn splatFragment(q: vec2f${brush ? ', look: vec2f' : ''}, color: vec4f) -> vec4f {
   let kc = exp(-0.5 * ${maxR2.toFixed(6)});
-  let a = color.a * (exp(-0.5 * dot(q, q)) - kc) / (1.0 - kc);
+  var a = color.a * (exp(-0.5 * dot(q, q)) - kc) / (1.0 - kc);
+${brush ? '  if (look.y > 0.0) { a = min(a * brush(q, look), 1.0); }' : ''}
   if (a < ${alphaCut.toFixed(8)}) { discard; }
   return vec4f(color.rgb * a, a);
-}`);
+}`, brush ? [brushFn] : []);
 
 function borrowedAttribute(three, attribute, gpuBuffer) {
     three.backend.get(attribute).buffer = gpuBuffer;
@@ -320,7 +345,8 @@ class SplatPool {
     #params = uniform(new Vector3(0.05, 0.04, 1024));
     #size = new Vector2();
     #geometry = null;
-    #material = null;
+    #materials = new Map();
+    #makeMaterial = null;
     #borrowed = [];
     #wanted = { capacity: 0, maxDraw: 0 };
     #intervalData = new Uint32Array(2048);
@@ -355,7 +381,7 @@ class SplatPool {
         for (const mesh of this.meshes.values()) mesh.removeFromParent();
         this.meshes.clear();
         for (const pending of this.#hitTests.splice(0)) pending.resolve(null);
-        this.#dispose(this.#geometry, this.#material, this.#borrowed);
+        this.#dispose(this.#geometry, this.#materials, this.#borrowed);
         this.renderer.destroy();
     }
 
@@ -383,17 +409,29 @@ class SplatPool {
         this.#build();
     }
 
-    #dispose(geometry, material, borrowed) {
+    #dispose(geometry, materials, borrowed) {
         for (const attribute of borrowed) returnAttribute(this.three, attribute);
         geometry?.dispose();
-        material?.dispose();
+        for (const material of materials.values()) material.dispose();
+    }
+
+    #materialFor(shown) {
+        const has = { growth: false, sway: false, brush: false };
+        for (const { growth, wetting, sway, brush } of shown) {
+            has.growth ||= !!(growth || wetting);
+            has.sway ||= !!sway;
+            has.brush ||= brush > 0;
+        }
+        const key = `${has.growth}${has.sway}${has.brush}`;
+        if (!this.#materials.has(key)) this.#materials.set(key, this.#makeMaterial(has));
+        return this.#materials.get(key);
     }
 
     #build() {
         if (this.#destroyed) return;
         const three = this.three;
         const renderer = this.renderer;
-        const stale = [this.#geometry, this.#material, this.#borrowed];
+        const stale = [this.#geometry, this.#materials, this.#borrowed];
         const order = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 1), renderer.order), 'uint', renderer.maxDraw).toReadOnly();
         const splatA = (this.splatA = storage(borrowedAttribute(three, new StorageBufferAttribute(new Float32Array(4), 4), renderer.splatA), 'vec4', renderer.capacity).toReadOnly());
         const splatB = storage(borrowedAttribute(three, new StorageBufferAttribute(new Uint32Array(4), 4), renderer.splatB), 'uvec4', renderer.capacity).toReadOnly();
@@ -408,42 +446,48 @@ class SplatPool {
         );
         const maxR2 = renderer.maxSigma * renderer.maxSigma;
         const tagged = order.element(vertexIndex.shiftRight(2));
-        const id = tagged.bitAnd(uint(SPLAT_MASK));
+        const id = splatIndexFn({ tagged });
         const firstRow = tagged.shiftRight(uint(SCENE_SHIFT)).mul(uint(TABLE_ROWS));
         const row = (name, column = 0) => this.#tableNode.element(firstRow.add(uint(ROW[name] + column)));
         const matrix = (name) => mat4Node(row(name, 0), row(name, 1), row(name, 2), row(name, 3));
-        const packed = splatVertex(
-            maxR2,
-            renderer.alphaCut,
-        )({
-            a: splatA.element(id),
-            b: splatB.element(id),
-            vidx: vertexIndex,
-            modelView: cameraViewMatrix.mul(matrix('model')),
-            proj: cameraProjectionMatrix,
-            viewport: this.#viewport,
-            params: vec4(this.#params, 0),
-            focus: matrix('focus'),
-            ...Object.fromEntries(VECTOR_ROWS.map((name) => [name, row(name)])),
-        });
-        const material = new NodeMaterial();
-        material.vertexNode = packed.element(0);
-        material.fragmentNode = splatFragment(maxR2, renderer.alphaCut)({ q: varying(packed.element(1).xy), color: varying(packed.element(2)) });
-        material.transparent = true;
-        material.fog = false;
-        material.depthWrite = false;
-        material.depthTest = true;
-        material.blending = CustomBlending;
-        material.blendSrc = OneFactor;
-        material.blendDst = OneMinusSrcAlphaFactor;
-        material.blendSrcAlpha = OneFactor;
-        material.blendDstAlpha = OneMinusSrcAlphaFactor;
+        this.#makeMaterial = (has) => {
+            const packed = splatVertex(
+                maxR2,
+                renderer.alphaCut,
+                has,
+            )({
+                a: splatA.element(id),
+                b: splatB.element(id),
+                vidx: vertexIndex,
+                modelView: cameraViewMatrix.mul(matrix('model')),
+                proj: cameraProjectionMatrix,
+                viewport: this.#viewport,
+                params: vec4(this.#params, 0),
+                focus: matrix('focus'),
+                ...Object.fromEntries(VECTOR_ROWS.map((name) => [name, row(name)])),
+                ...Object.fromEntries([...(has.growth ? GROWTH_ROWS : []), ...(has.sway ? SWAY_ROWS : [])].map((name) => [name, row(name)])),
+            });
+            const material = new NodeMaterial();
+            material.vertexNode = packed.element(0);
+            material.fragmentNode = splatFragment(maxR2, renderer.alphaCut, has.brush)({ q: varying(packed.element(1).xy), ...(has.brush ? { look: varying(packed.element(1).zw) } : {}), color: varying(packed.element(2)) });
+            material.transparent = true;
+            material.fog = false;
+            material.depthWrite = false;
+            material.depthTest = true;
+            material.blending = CustomBlending;
+            material.blendSrc = OneFactor;
+            material.blendDst = OneMinusSrcAlphaFactor;
+            material.blendSrcAlpha = OneFactor;
+            material.blendDstAlpha = OneMinusSrcAlphaFactor;
+            return material;
+        };
         this.#geometry = geometry;
-        this.#material = material;
+        this.#materials = new Map();
+        const plain = this.#materialFor([]);
         this.#borrowed = [order.value, splatA.value, splatB.value, indirect, index];
         for (const mesh of this.meshes.values()) {
             mesh.geometry = geometry;
-            mesh.material = material;
+            mesh.material = plain;
         }
         this.#dispose(...stale);
     }
@@ -454,7 +498,7 @@ class SplatPool {
         let root = member;
         while (root.parent) root = root.parent;
         if (!root.isScene || this.meshes.has(root)) return;
-        const mesh = new Mesh(this.#geometry, this.#material);
+        const mesh = new Mesh(this.#geometry, this.#materialFor([]));
         mesh.name = 'Gaussian splats';
         mesh.frustumCulled = false;
         mesh.onBeforeRender = (three, scene, camera) => this.#frame(mesh, camera);
@@ -514,7 +558,7 @@ class SplatPool {
         for (const member of this.members) {
             const state = standing(member, root);
             if (state !== 'elsewhere') present++;
-            if (state === 'shown' && member.scene) shown.push(member);
+            if (state === 'shown' && member.scene && !member.gone) shown.push(member);
         }
         if (present === 0) {
             this.meshes.delete(root);
@@ -525,6 +569,7 @@ class SplatPool {
             this.#crowded = true;
             shown.length = SCENE_SLOTS;
         }
+        if (mesh.parent) mesh.material = this.#materialFor(shown);
         const { views, eye, forward, near, size } = this.#viewpoint(camera);
         const now = performance.now();
         const scenes = [];
@@ -615,6 +660,11 @@ export class GaussianSplats extends Object3D {
     fog = null;
     gather = null;
     waterlines = null;
+    growth = null;
+    gone = false;
+    wetting = null;
+    sway = null;
+    brush = 0;
 
     constructor(renderer, options = {}) {
         super();
@@ -672,6 +722,32 @@ export class GaussianSplats extends Object3D {
         return this;
     }
 
+    async loadPoints(count) {
+        const pool = (this.#pool = SplatPool.join(this.#three, this.#options, this));
+        await pool.ready;
+        if (this.#disposed) return this;
+        this.slice = new SplatSlice(pool, count, count);
+        this.scene = new PointScene(this.slice, count);
+        this.visible = true;
+        return this;
+    }
+
+    writePoints(centersAndColors, firstPoint = 0) {
+        const renderer = this.#pool.renderer;
+        renderer.device.queue.writeBuffer(renderer.splatA, (this.scene.base + firstPoint) * 16, centersAndColors);
+    }
+
+    writePointSizes(sigmasM) {
+        const shapes = new Uint32Array(this.scene.count * 4);
+        const scales = new Float32Array(shapes.buffer);
+        for (let i = 0; i < this.scene.count; i++) {
+            shapes.set(ROUND_SPLAT_SHAPE, i * 4);
+            scales[i * 4 + 3] = sigmasM[i] * sigmasM[i];
+        }
+        const renderer = this.#pool.renderer;
+        renderer.device.queue.writeBuffer(renderer.splatB, this.scene.base * 16, shapes);
+    }
+
     updateMatrixWorld(force) {
         super.updateMatrixWorld(force);
         this.#pool?.attend(this);
@@ -708,6 +784,7 @@ export class GaussianSplats extends Object3D {
         const model = this.matrixWorld.elements;
         for (let column = 0; column < 4; column++) this.effectRows[ROW.model + column].fromArray(model, column * 4);
         this.#row('flags').x = this.scene.antialiased ? 1 : 0;
+        this.#row('flags').y = this.brush;
         const reveal = this.#row('revealIn');
         const vignette = this.#row('vignetteIn');
         const soft = this.#row('soft');
@@ -761,6 +838,9 @@ export class GaussianSplats extends Object3D {
         }
         this.#updateGather(invModel, worldScale);
         this.#updateWaterlines();
+        writeGrowth(this.growth, this.matrixWorld, this.#row('growPlane'), this.#row('growWhen'), this.#row('growSpan'), this.#row('growFrom'));
+        writeWetting(this.wetting, this.matrixWorld, this.#row('wetAlong'), this.#row('wetAcross'), this.#row('wetWater'));
+        writeSway(this.sway, this.matrixWorld, this.#row('swayAlong'), this.#row('swayUp'), this.#row('swayAcross'), this.#row('swayWind'), this.#row('swayLook'));
         const fog = this.fog;
         this.#row('fogColor').w = fog ? 1 : 0;
         if (fog) {
