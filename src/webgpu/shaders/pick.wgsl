@@ -12,7 +12,6 @@ struct Pick {
 }
 
 const SCENE_SHIFT = 28u;
-const SPLAT_MASK = 0x0fffffffu;
 
 struct SplatA { pos: vec3f, color: u32 }
 
@@ -27,7 +26,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (i >= P.count) { return; }
   let id = activeIds[i];
   if ((id >> SCENE_SHIFT) != P.scene) { return; }
-  let a = A[id & SPLAT_MASK];
+  // Quest 3's driver reads zeros when an index is masked with &, extractBits works
+  let a = A[extractBits(id, 0u, SCENE_SHIFT)];
   if (unpack4x8unorm(a.color).a < P.minAlpha) { return; }
   let w = (P.model * vec4f(a.pos, 1.0)).xyz;
   let d = w.xz - P.start.xz;
