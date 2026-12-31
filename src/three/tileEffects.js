@@ -17,6 +17,7 @@ import {
     texture,
     vec2,
     hash,
+    mat4,
     modelWorldMatrix,
     modelWorldMatrixInverse,
     mx_noise_float,
@@ -71,6 +72,15 @@ const EDGE_WIDTH = 0.06;
 const CRACK_ID_RANGE = 1000;
 const SAME_ID = 0.02;
 const MAX_STRETCH = 1.25;
+
+const onlyWhile = (condition, otherwise, value) =>
+    Fn(() => {
+        const result = otherwise.toVar();
+        If(condition, () => {
+            result.assign(value());
+        });
+        return result;
+    })();
 
 export class TileEffects {
     revealCenter = uniform(new Vector3());
@@ -140,20 +150,18 @@ export class TileEffects {
         const nodes = {};
         const fx = this.crumble;
         const rest = modelWorldMatrix.mul(vec4(positionGeometry, 1)).xyz;
-        const whileCrumbling = (fallback, value) =>
-            Fn(() => {
-                const result = fallback.toVar();
-                If(fx.time.greaterThan(0), () => {
-                    const { c0, c1, c2 } = crumblePiece(rest.xz, fx.unit);
-                    result.assign(value(c0, c1, c2));
-                });
-                return result;
-            })();
-        const crackIds = whileCrumbling(vec3(-1), (c0, c1, c2) => vec3(hash(c0.z.add(0.5)), hash(c1.z.add(0.5)), hash(c2.z.add(0.5))).mul(CRACK_ID_RANGE));
-        const crackTimesNow = whileCrumbling(vec4(1e9), (c0, c1, c2) => {
-            const t = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
-            return vec4(t.x, t.y, crumbSeamS(t), t.w);
-        });
+        const crumbling = fx.time.greaterThan(0);
+        const piece = Fn(() => {
+            const cells = mat4(vec4(0), vec4(0), vec4(0), vec4(1e9)).toVar();
+            If(crumbling, () => {
+                const { c0, c1, c2 } = crumblePiece(rest.xz, fx.unit);
+                cells.assign(mat4(c0, c1, c2, crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS)));
+            });
+            return cells;
+        })().toVar();
+        const [c0, c1, c2, times] = [0, 1, 2, 3].map((column) => piece.element(column));
+        const crackIds = select(crumbling, vec3(hash(c0.z.add(0.5)), hash(c1.z.add(0.5)), hash(c2.z.add(0.5))).mul(CRACK_ID_RANGE), vec3(-1));
+        const crackTimesNow = select(crumbling, vec4(times.x, times.y, crumbSeamS(times), times.w), vec4(1e9));
         const flatIds = varying(crackIds).setInterpolation('flat');
         const crackTimes = varying(crackTimesNow).setInterpolation('flat');
         const blendedIds = varying(crackIds);
@@ -173,21 +181,19 @@ export class TileEffects {
         const smooth = vec3(rest.x, mix(this.sculptRim, this.sculptCenter.y.add(domeHeight), SCULPT_START_HEIGHT), rest.z);
         nodes.positionNode = Fn(() => {
             const local = positionLocal.toVar();
+            piece.toStack();
             If(this.sculpt.lessThan(1), () => {
                 local.assign(modelWorldMatrixInverse.mul(vec4(mix(smooth, rest, shaped), 1)).xyz);
             });
             If(fx.time.greaterThan(0), () => {
-                const cells = crumblePiece(rest.xz, fx.unit);
-                const { c0, c1, c2 } = cells;
-                const times = crumbleTimes(c0, c1, c2, fx.center, fx.radius, fx.durationS);
-                const heights = crumbleHeights(this.capture, cells, fx.center.y);
+                const heights = crumbleHeights(this.capture, { c0, c1, c2 }, fx.center.y);
                 const moved = crumbleMove(rest, fx.time, c0, c1, c2, times, heights, fx.center, fx.wind, fx.gravity, fx.unit);
                 local.assign(modelWorldMatrixInverse.mul(vec4(moved, 1)).xyz);
             });
             return local;
         })();
 
-        const grain = mx_noise_float(positionWorld.mul(NOISE_PER_M)).mul(0.5).add(0.5);
+        const grain = onlyWhile(this.reveal.lessThan(1), float(0.5), () => mx_noise_float(positionWorld.mul(NOISE_PER_M)).mul(0.5).add(0.5));
         const distance = positionWorld.sub(this.revealCenter).length().div(this.revealRadius).add(grain.sub(0.5).mul(0.25));
         const revealCut = this.reveal.mul(1.3).sub(0.05);
         const revealEdge = float(1)
@@ -216,7 +222,7 @@ export class TileEffects {
         const formed = varying(shaped);
         const painted = mix(this.clay, materialColor.rgb, smoothstep(0.55, 1, formed));
         const acrossReach = rest.div(this.reach);
-        const patches = mx_noise_float(acrossReach.mul(SNOW_PATCHES_PER_REACH)).mul(0.5).add(0.5);
+        const patches = onlyWhile(this.snow.greaterThan(0), float(0.5), () => mx_noise_float(acrossReach.mul(SNOW_PATCHES_PER_REACH)).mul(0.5).add(0.5));
         const aboveDome = length(rest.sub(this.sculptCenter)).sub(this.sculptRadius);
         const towardPeak = aboveDome.sub(this.reliefMean).div(this.reliefPeak.sub(this.reliefMean).max(1e-6));
         const belowPeak = clamp(float(1).sub(towardPeak).mul(0.5), 0, 1);
@@ -226,8 +232,9 @@ export class TileEffects {
         const snowed = belowSnowLine.mul(mix(SNOW_ON_STEEP, 1, flatness)).mul(SNOW_OPACITY);
         const ripplesAt = acrossReach.mul(RIPPLES_PER_REACH);
         const flowing = time.mul(RIPPLE_CYCLES_PER_S);
-        const ripple = mx_noise_float(vec3(ripplesAt.x, ripplesAt.y.add(flowing), ripplesAt.z)).mul(0.5).add(0.5);
-        const sparkle = mx_noise_float(vec3(ripplesAt.x.mul(2.3), ripplesAt.y.mul(2.3).add(flowing.mul(1.7)), ripplesAt.z.mul(2.3))).mul(0.5).add(0.5);
+        const wet = flowed.greaterThan(0);
+        const ripple = onlyWhile(wet, float(0.5), () => mx_noise_float(vec3(ripplesAt.x, ripplesAt.y.add(flowing), ripplesAt.z)).mul(0.5).add(0.5));
+        const sparkle = onlyWhile(wet, float(0.5), () => mx_noise_float(vec3(ripplesAt.x.mul(2.3), ripplesAt.y.mul(2.3).add(flowing.mul(1.7)), ripplesAt.z.mul(2.3))).mul(0.5).add(0.5));
         const water = mix(mix(this.riverDeep, this.riverWater, ripple), this.riverGlint, smoothstep(0.7, 0.9, sparkle).mul(RIVER_GLINT));
         const foam = flowed.mul(float(1).sub(smoothstep(RIVER_FRONT, RIVER_FRONT * 4, ahead))).mul(RIVER_FOAM);
         const watered = isRiver ? mix(mix(this.riverbed, this.snowColor, snowed), mix(water, this.riverGlint, foam), flowed) : mix(painted, this.snowColor, snowed);

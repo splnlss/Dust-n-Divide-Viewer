@@ -1,14 +1,24 @@
-import { BufferAttribute, BufferGeometry, DoubleSide, Mesh, MeshBasicNodeMaterial, Sphere, Vector2, Vector3, Vector4 } from 'three/webgpu';
-import { abs, clamp, float, max, positionGeometry, sRGBTransferOETF, texture, uniform, varying, vec2, vec3 } from 'three/tsl';
+import { BufferAttribute, BufferGeometry, DoubleSide, MathUtils, Matrix4, Mesh, MeshBasicNodeMaterial, Sphere, Vector2, Vector3, Vector4 } from 'three/webgpu';
+import { abs, clamp, float, max, positionGeometry, sRGBTransferOETF, smoothstep, texture, uniform, varying, vec2, vec3 } from 'three/tsl';
 import { VideoFrames } from './VideoFrames.js';
+import { AFTER_SPLATS, advanceGhost, ghostDust, ghostLook, ghostSurface, ghostUniforms } from './videoGhost.js';
 
 const GRID = [256, 272];
 const DETAIL_RANGE_M = 0.04;
+const SCALE = new Vector3();
+const NEIGHBOURS = [-1, 0, 1].flatMap((x) => [-1, 0, 1].map((y) => [x, y]));
+const FACE_ZONE = [0.05, 0.3];
 
 export class VideoRelief extends Mesh {
     #video;
     #frames;
     #opacity = uniform(1);
+    #live = null;
+    #nearness = uniform(1);
+    #seenWithinM = null;
+    #windWorld = new Vector3(-1, 0, 0);
+    #toLocal = new Matrix4();
+    #followedMs = performance.now();
 
     static async load(packUrl, options = {}) {
         const response = await fetch(packUrl);
@@ -17,7 +27,7 @@ export class VideoRelief extends Mesh {
         return new VideoRelief(pack, new URL(pack.video, packUrl).href, options);
     }
 
-    constructor(pack, videoUrl, { squash = 0.35, tearM = 0.08, loop = true } = {}) {
+    constructor(pack, videoUrl, { squash = 0.35, tearM = 0.08, loop = true, ghost = null } = {}) {
         const video = Object.assign(document.createElement('video'), { muted: true, loop, playsInline: true, crossOrigin: 'anonymous', preload: 'auto', src: videoUrl });
         const frames = new VideoFrames(video);
         // three's WebGPU renderer only takes sRGB video, so data layers are re-encoded after sampling to get their raw values back
@@ -28,7 +38,10 @@ export class VideoRelief extends Mesh {
         this.#video = video;
         this.#frames = frames;
         this.pack = pack;
-        this.onBeforeRender = () => frames.update();
+        this.onBeforeRender = (renderer, scene, camera) => {
+            frames.update();
+            if (this.#live) this.#follow(camera);
+        };
 
         const rects = pack.layout_rects_xywh;
         const [packW, packH] = pack.packed_size;
@@ -54,19 +67,68 @@ export class VideoRelief extends Mesh {
             return detail ? base.add(vertexRaw(detail, uv).mul(255).sub(128).div(127).mul(DETAIL_RANGE_M)) : base;
         };
 
+        const jumpAt = (uv, z) => max(max(abs(depthAt(uv.add(vec2(step.x, 0))).sub(z)), abs(depthAt(uv.sub(vec2(step.x, 0))).sub(z))), max(abs(depthAt(uv.add(vec2(0, step.y))).sub(z)), abs(depthAt(uv.sub(vec2(0, step.y))).sub(z))));
+        const placeAt = (uv, z) => {
+            const squashed = float(pivot.z).add(z.sub(pivot.z).mul(squash));
+            const px = uv.mul(colourSize);
+            return vec3(px.x.sub(camera.cx).div(camera.fx).mul(squashed).sub(pivot.x), px.y.sub(camera.cy).div(camera.fx).mul(squashed).sub(pivot.y).negate(), squashed.sub(pivot.z).negate());
+        };
+
         const uv = positionGeometry.xy;
         const z = depthAt(uv);
-        const jump = max(max(abs(depthAt(uv.add(vec2(step.x, 0))).sub(z)), abs(depthAt(uv.sub(vec2(step.x, 0))).sub(z))), max(abs(depthAt(uv.add(vec2(0, step.y))).sub(z)), abs(depthAt(uv.sub(vec2(0, step.y))).sub(z))));
-        const torn = varying(jump.greaterThan(tearM).select(1, 0));
-        const squashed = float(pivot.z).add(z.sub(pivot.z).mul(squash));
-        const px = uv.mul(colourSize);
-        const onRay = vec3(px.x.sub(camera.cx).div(camera.fx).mul(squashed), px.y.sub(camera.cy).div(camera.fx).mul(squashed), squashed);
-        material.positionNode = vec3(onRay.x.sub(pivot.x), onRay.y.sub(pivot.y).negate(), onRay.z.sub(pivot.z).negate());
-
+        const torn = varying(jumpAt(uv, z).greaterThan(tearM).select(1, 0));
         const surfaceUv = varying(uv);
         material.maskNode = torn.lessThan(0.001).and(sRGBTransferOETF(texture(map, packUv(alpha, surfaceUv)).rgb).r.greaterThanEqual(0.5));
-        material.colorNode = texture(map, packUv(colour, surfaceUv)).rgb;
-        material.opacityNode = this.#opacity;
+
+        const look = ghostLook(ghost);
+        if (!look) {
+            material.positionNode = placeAt(uv, z);
+            material.colorNode = texture(map, packUv(colour, surfaceUv)).rgb;
+            material.opacityNode = this.#opacity;
+            return;
+        }
+        const faceZone = rects.face_zone ? rect('face_zone') : null;
+        const surface = {
+            widthPx: camera.width,
+            heightPx: camera.height,
+            opacity: this.#opacity.mul(this.#nearness),
+            alphaAt: (at) => vertexRaw(alpha, at),
+            faceAt: (at) => (faceZone ? smoothstep(...FACE_ZONE, vertexRaw(faceZone, at)) : float(0)),
+            positionAt: (at) => placeAt(at, depthAt(at)),
+            uvAt: (at) => {
+                const squashed = float(pivot.z).sub(at.z);
+                const px = vec2(at.x.add(pivot.x), float(pivot.y).sub(at.y)).mul(camera.fx).div(squashed).add(vec2(camera.cx, camera.cy));
+                return px.div(colourSize);
+            },
+            colorAt: (at) => texture(map, packUv(colour, at)).level(0).rgb,
+        };
+        const live = (this.#live = ghostUniforms(look));
+        this.#seenWithinM = look.seenWithinM;
+        const place = placeAt(uv, z).toVar();
+        const blank = NEIGHBOURS.map(([x, y]) => vertexRaw(alpha, uv.add(step.mul(vec2(x, y))))).reduce((most, a) => max(most, a)).lessThan(0.3);
+        material.positionNode = blank.select(vec3(uniform(NaN)), place);
+        const { color, opacity } = ghostSurface(look, live, surface, surfaceUv, varying(place), uv);
+        material.colorNode = color;
+        material.opacityNode = opacity;
+        material.alphaTest = 0.02;
+        material.transparent = true;
+        this.renderOrder = AFTER_SPLATS;
+        this.add(...ghostDust(look, live, surface));
+    }
+
+    blow(windMps) {
+        if (Math.hypot(...windMps) > 0.01) this.#windWorld.fromArray(windMps).normalize();
+    }
+
+    #follow(camera) {
+        this.#toLocal.copy(this.matrixWorld).invert();
+        this.#live.wind.value.copy(this.#windWorld).transformDirection(this.#toLocal);
+        const nowMs = performance.now();
+        advanceGhost(this.#live, (nowMs - this.#followedMs) / 1000);
+        this.#followedMs = nowMs;
+        const eye = this.#live.eye.value.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(this.#toLocal);
+        const [fullM, goneM] = this.#seenWithinM;
+        this.#nearness.value = 1 - MathUtils.smoothstep(eye.length() * this.getWorldScale(SCALE).y, fullM, goneM);
     }
 
     get opacity() {
@@ -74,7 +136,7 @@ export class VideoRelief extends Mesh {
     }
     set opacity(value) {
         this.#opacity.value = value;
-        this.material.transparent = value < 1;
+        this.material.transparent = !!this.#live || value < 1;
     }
 
     get video() {
@@ -102,6 +164,10 @@ export class VideoRelief extends Mesh {
         this.#video.removeAttribute('src');
         this.#video.load();
         this.#frames.dispose();
+        for (const layer of this.children) {
+            layer.geometry.dispose();
+            layer.material.dispose();
+        }
         this.geometry.dispose();
         this.material.dispose();
     }

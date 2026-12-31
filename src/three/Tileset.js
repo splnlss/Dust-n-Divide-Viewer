@@ -413,7 +413,7 @@ export class Tileset extends Group {
     #startDust() {
         const count = this.dust.count ?? 100000;
         const sites = (this.dust.into ?? []).map((site) => ({ ...site, source: site.splats.gatherSource })).filter((site) => site.source?.ranges.length);
-        if (this.#dust?.count !== count || siteSignature(this.#dust.sites) !== siteSignature(sites)) {
+        if (this.#dust?.requested !== count || siteSignature(this.#dust.sites) !== siteSignature(sites)) {
             this.#dust?.removeFromParent();
             this.#dust?.dispose();
             this.#dust = new CrumbleDust(this.#renderer, this.#effects.crumble, this.#capture, { count, sites });

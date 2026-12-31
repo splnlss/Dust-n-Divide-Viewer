@@ -1,10 +1,13 @@
 import { Matrix4, Sprite, SpriteNodeMaterial, Vector3 } from 'three/webgpu';
-import { Fn, If, clamp, dot, float, floatBitsToUint, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, sin, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, clamp, dot, float, floatBitsToUint, hash, instanceIndex, instancedArray, ivec2, length, max, mix, modelWorldMatrixInverse, mx_noise_vec3, normalize, pow, select, sin, smoothstep, sqrt, step, textureLoad, uint, uniform, unpackUnorm4x8, uv, varying, vec2, vec3, vec4 } from 'three/tsl';
 import { crumbleHeights, crumbleMove, crumblePiece, crumbleTimes } from './crumble.js';
 import { CAPTURE_PX } from './surfaceCapture.js';
 import { riverOffsetNode } from './RiverStrip.js';
+import { standalone } from '../platform.js';
 
-const MIN_GRAIN_M = 0.06;
+// Tuned on Quest 3: a third of the dust, each grain larger and each puff denser to cover as much
+const DRAWN_SHARE = standalone ? 1 / 3 : 1;
+const MIN_GRAIN_M = 0.06 / Math.sqrt(DRAWN_SHARE);
 const GRAIN_RANGE = 12;
 const PUFF_SHARE = 0.15;
 const SPAWN_STEP_S = 0.05;
@@ -17,7 +20,7 @@ const PUFF_MIN_M = 3;
 const PUFF_MAX_M = 10;
 const PUFF_GROW_S = 3;
 const PUFF_SPREAD_MPS = 1.2;
-const PUFF_OPACITY = 0.14;
+const PUFF_OPACITY = 1 - (1 - 0.14) ** (1 / DRAWN_SHARE);
 const PUFF_LIGHT = [0.78, 0.58, 0.4];
 const COURSE_JOINED_AT = 0.3;
 const COURSE_LEFT_FROM = 0.55;
@@ -59,6 +62,7 @@ export class CrumbleDust extends Sprite {
     #init;
     #assign = [];
     #step;
+    #place;
     #cloud = null;
 
     constructor(renderer, crumble, capture, { count = 100000, sites = [] } = {}) {
@@ -68,10 +72,11 @@ export class CrumbleDust extends Sprite {
         this.#capture = capture;
         this.#sites = sites.map((site) => ({ ...site, originNode: uniform(site.origin.clone()), towardNode: uniform(site.toward.clone()), modelNode: uniform(new Matrix4().copy(site.source.matrixWorld)) }));
         this.sites = sites;
-        this.count = count;
+        this.requested = count;
+        this.count = Math.ceil(count * DRAWN_SHARE);
         this.frustumCulled = false;
         this.visible = false;
-        this.#build(count);
+        this.#build(this.count);
     }
 
     set lifeS(seconds) {
@@ -111,12 +116,14 @@ export class CrumbleDust extends Sprite {
         this.#dt.value = dtS;
         this.#invScale.value = 1 / this.matrixWorld.getMaxScaleOnAxis();
         this.#renderer.compute(this.#step);
+        this.#renderer.compute(this.#place);
     }
 
     dispose() {
         this.#init.dispose();
         for (const assign of this.#assign) assign.dispose();
         this.#step.dispose();
+        this.#place.dispose();
         for (const attribute of this.#storage) attribute.dispose();
         this.material.dispose();
         this.#cloud?.material.dispose();
@@ -130,7 +137,9 @@ export class CrumbleDust extends Sprite {
         const vel = instancedArray(count, 'vec4');
         const targets = instancedArray(count, 'vec4');
         const targetPaint = instancedArray(count, 'vec4');
-        this.#storage = [rest.value, paint.value, pos.value, vel.value, targets.value, targetPaint.value];
+        const placed = instancedArray(count, 'vec4');
+        const tinted = instancedArray(count, 'vec4');
+        this.#storage = [rest.value, paint.value, pos.value, vel.value, targets.value, targetPaint.value, placed.value, tinted.value];
         const capture = this.#capture;
         const colorTexture = capture.colorTexture;
         const grainSeed = (k) => hash(float(instanceIndex).mul(13).add(k));
@@ -291,7 +300,14 @@ export class CrumbleDust extends Sprite {
             };
         };
 
-        const g = view(instanceIndex);
+        this.#place = Fn(() => {
+            const g = view(instanceIndex);
+            const shrink = select(g.gathered, mix(1, 0.3, smoothstep(0.4, 1, g.flight)), float(1));
+            placed.element(instanceIndex).assign(vec4(g.shown, g.look.w.mul(g.fade).mul(shrink)));
+            tinted.element(instanceIndex).assign(vec4(g.tint, 1));
+        })().compute(count);
+
+        const grain = placed.element(instanceIndex);
         const disc = uv().mul(2).sub(1);
         const r2 = dot(disc, disc);
         const normal = normalize(vec3(disc, sqrt(float(1).sub(r2).max(0))));
@@ -299,10 +315,9 @@ export class CrumbleDust extends Sprite {
             .mul(0.45)
             .add(0.55);
         const material = this.material;
-        material.positionNode = modelWorldMatrixInverse.mul(vec4(g.shown, 1)).xyz;
-        const shrink = select(g.gathered, mix(1, 0.3, smoothstep(0.4, 1, g.flight)), float(1));
-        material.scaleNode = g.look.w.mul(g.fade).mul(shrink).mul(this.#invScale);
-        material.colorNode = vec4(g.tint.mul(shade), 1);
+        material.positionNode = modelWorldMatrixInverse.mul(vec4(grain.xyz, 1)).xyz;
+        material.scaleNode = grain.w.mul(this.#invScale);
+        material.colorNode = vec4(varying(tinted.element(instanceIndex).xyz).mul(shade), 1);
         material.maskNode = r2.lessThan(1);
 
         const puffIndex = instanceIndex.mul(PUFF_STRIDE);

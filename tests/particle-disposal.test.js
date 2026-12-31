@@ -41,16 +41,16 @@ test('disposing crumble bodies releases all three buffers and pipelines', t => {
     capture.dispose();
 });
 
-test('disposing crumble dust releases six buffers and each site assignment pipeline', t => {
+test('disposing crumble dust releases eight buffers and each site assignment pipeline', t => {
     const { renderer, active, attributes } = observeDisposal(t);
     const capture = new SurfaceCapture();
     const site = { origin:new Vector3(), toward:new Vector3(), source:{matrixWorld:new Matrix4(), ranges:[]}};
     const dust = new CrumbleDust(renderer, new TileEffects(capture).crumble, capture, {count:16, sites:[site, site]});
     dust.start({startS:0, endS:1, minFlightS:0.1});
     dust.step(1/30);
-    assert.equal(active.size, 4);
+    assert.equal(active.size, 5);
     dust.dispose();
     assert.equal(active.size, 0);
-    assert.equal(attributes.mock.callCount(), 6);
+    assert.equal(attributes.mock.callCount(), 8);
     capture.dispose();
 });

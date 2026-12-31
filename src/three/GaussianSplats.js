@@ -35,7 +35,10 @@ const WATER_ROWS = ['A', 'B'].map((reach) => [`waterAlong${reach}`, `waterAbove$
 const GROWTH_ROWS = ['growPlane', 'growWhen', 'growSpan', 'growFrom', 'wetAlong', 'wetAcross', 'wetWater'];
 const SWAY_ROWS = ['swayAlong', 'swayUp', 'swayAcross', 'swayWind', 'swayLook'];
 const ROW_DEFAULTS = { revealIn: [0, 0, 0, 1e9], vignetteIn: [0, 0, 0, 1e9], buildUp: [0, 1, 0, 1], buildSide: [1, 0, 0, 1], scatterDown: [0, -1, 0, 1], grade: [1, 1, 1, 1], focusOutside: [1, 0, 0, 0], gatherFrom: [0, 0, 0, 1], gatherTo: [0, 0, 0, 1], gatherCut: [0, 0, 0, -1] };
-const VECTOR_ROWS = Object.keys(ROW).filter((name) => !['model', 'focus', ...GROWTH_ROWS, ...SWAY_ROWS].includes(name));
+const FOCUS_ROWS = ['focusLook', 'focusDust', 'focusWind', 'focusOutside'];
+const MOVING_ROWS = ['build', 'buildUp', 'buildSide', 'buildTimes', 'scatter', 'scatterDrift', 'scatterDown', 'scatterShape', 'gatherFrom', 'gatherTo', 'gatherProgress', 'gatherCut', ...WATER_ROWS.flat()];
+const BASE_ROWS = Object.keys(ROW).filter((name) => !['model', 'focus', ...GROWTH_ROWS, ...SWAY_ROWS, ...FOCUS_ROWS, ...MOVING_ROWS].includes(name));
+const vectorRows = ({ growth, sway, focus, moving }) => [...BASE_ROWS, ...(moving ? MOVING_ROWS : []), ...(focus ? FOCUS_ROWS : []), ...(growth ? GROWTH_ROWS : []), ...(sway ? SWAY_ROWS : [])];
 
 const DEFAULTS = {
     budget: standalone ? 1_000_000 : 3_000_000,
@@ -69,10 +72,10 @@ export async function createWebGPURenderer(parameters = {}) {
     return renderer;
 }
 
-const splatVertex = (maxR2, alphaCut, { growth, sway, brush }) =>
+const splatVertex = (maxR2, alphaCut, { growth, sway, brush, focus, moving }) =>
     wgslFn(
         `
-fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f, revealIn: vec4f, vignetteIn: vec4f, soft: vec4f, build: vec4f, buildUp: vec4f, buildSide: vec4f, buildTimes: vec4f, scatter: vec4f, scatterDrift: vec4f, scatterDown: vec4f, scatterShape: vec4f, grade: vec4f, focus: mat4x4f, focusLook: vec4f, focusDust: vec4f, focusWind: vec4f, focusOutside: vec4f, fogColor: vec4f, fogRange: vec4f, gatherFrom: vec4f, gatherTo: vec4f, gatherProgress: vec4f, gatherCut: vec4f, flags: vec4f, waterAlongA: vec4f, waterAboveA: vec4f, waterAcrossA: vec4f, waterAlongB: vec4f, waterAboveB: vec4f, waterAcrossB: vec4f${[...(growth ? GROWTH_ROWS : []), ...(sway ? SWAY_ROWS : [])].map((name) => `, ${name}: vec4f`).join('')}) -> mat4x4f {
+fn splatVertex(a: vec4f, b: vec4<u32>, vidx: u32, modelView: mat4x4f, proj: mat4x4f, viewport: vec2f, params: vec4f${focus ? ', focus: mat4x4f' : ''}${vectorRows({ growth, sway, focus, moving }).map((name) => `, ${name}: vec4f`).join('')}) -> mat4x4f {
   let MAX_R2 = ${maxR2.toFixed(6)};
   let ALPHA_CUT = ${alphaCut.toFixed(8)};
   let LOWPASS = 0.3;
@@ -88,7 +91,7 @@ ${growth ? `  let grown = growth(a.xyz, growPlane, growWhen, growSpan, growFrom)
   if (grown.z <= 0.0) { return culled; }` : ''}
   var center = a.xyz;
   var scatterFade = 1.0;
-  if (scatterShape.y > 0.0) {
+${moving ? `  if (scatterShape.y > 0.0) {
     let seed = fract(sin(dot(a.xyz, vec3f(39.3468, 11.135, 83.155))) * 43758.5453);
     let d = a.xyz - scatter.xyz;
     let edge = 1.0 - clamp(length(d - scatterDown.xyz * dot(d, scatterDown.xyz)) / scatterShape.z, 0.0, 1.0);
@@ -99,17 +102,20 @@ ${growth ? `  let grown = growth(a.xyz, growPlane, growWhen, growSpan, growFrom)
     center = a.xyz + (scatterDrift.xyz + tumble) * since + scatterDown.xyz * (0.5 * scatterDrift.w * since * since);
     scatterFade = 1.0 - smoothstep(0.0, scatterDown.w, since);
     if (scatterFade <= 0.0) { return culled; }
-  }
+  }` : ''}
 ${growth ? `  if (growWhen.y > 0.0) { center += growPlane.xyz * dot(growPlane, vec4f(a.xyz, 1.0)) * (grown.x - 1.0); }` : ''}
 ${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast<u32>(a.w)).rgb, swayAlong, swayUp, swayAcross, swayWind, swayLook)${growth ? ' * min(grown.x, 1.0)' : ''}; }` : ''}
   var inFocus = 1.0;
   var focusAlpha = 1.0;
   var driftSize = 1.0;
   var drifting = 0.0;
-  if (focusDust.w > 0.0) {
-    let reach = length((focus * vec4f(a.xyz, 1.0)).xyz);
-    let featherEdge = 1.0 + max(focusLook.x, 1e-4);
-    inFocus = (1.0 - smoothstep(1.0, featherEdge, reach)) * (1.0 - focusOutside.y);
+${focus ? `  if (focusDust.w > 0.0) {
+    inFocus = 0.0;
+    if (focusOutside.y < 1.0) {
+      let reach = length((focus * vec4f(a.xyz, 1.0)).xyz);
+      let featherEdge = 1.0 + max(focusLook.x, 1e-4);
+      inFocus = (1.0 - smoothstep(1.0, featherEdge, reach)) * (1.0 - focusOutside.y);
+    }
     focusAlpha = mix(focusLook.y, 1.0, inFocus);
     let seed = fract(sin(dot(a.xyz, vec3f(93.989, 67.345, 21.427))) * 24634.6345);
     let windSpeed = length(focusWind.xyz);
@@ -134,12 +140,13 @@ ${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast
     inFocus = mix(1.0, inFocus, focusDust.w);
     focusAlpha = mix(1.0, focusAlpha, focusDust.w);
     driftSize = mix(1.0, driftSize, focusDust.w);
-  }
-  let pulled = gather(center, gatherFrom, gatherTo, gatherProgress);
+  }` : ''}
+  var gatherSize = 1.0;
+${moving ? `  let pulled = gather(center, gatherFrom, gatherTo, gatherProgress);
   center = pulled.xyz;
-  let gatherSize = mix(1.0, gatherTo.w, pulled.w);
+  gatherSize = mix(1.0, gatherTo.w, pulled.w);
   focusAlpha *= mix(1.0, 1.0 - smoothstep(1.0, GATHER_CROP, distance(a.xyz, gatherFrom.xyz) / gatherFrom.w), pulled.w);
-  if (dot(a.xyz, gatherCut.xyz) < gatherCut.w) { focusAlpha *= 1.0 - pulled.w; }
+  if (dot(a.xyz, gatherCut.xyz) < gatherCut.w) { focusAlpha *= 1.0 - pulled.w; }` : ''}
   if (focusAlpha <= 0.0) { return culled; }
   let vp = (modelView * vec4f(center, 1.0)).xyz;
   let depth = -vp.z;
@@ -149,7 +156,7 @@ ${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast
   let toReveal = distance(a.xyz, revealIn.xyz) + jitter * soft.x;
   if (toReveal > revealIn.w) { return culled; }
   var appear = 1.0;
-  if (buildTimes.z > 0.5) {
+${moving ? `  if (buildTimes.z > 0.5) {
     let d = a.xyz - build.xyz;
     let up = dot(d, buildUp.xyz);
     let across = d - buildUp.xyz * up;
@@ -158,12 +165,12 @@ ${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast
     let landS = mix(buildTimes.x, buildTimes.y, order);
     appear = smoothstep(landS - 0.1, landS + 0.4, build.w);
     if (appear <= 0.0) { return culled; }
-  }
+  }` : ''}
   let grow = clamp((revealIn.w - toReveal) / max(soft.x, 1e-4), 0.0, 1.0) * appear * scatterFade;
   let toVignette = distance(a.xyz, vignetteIn.xyz) + (jitter - 0.5) * soft.y;
   col.a *= grow * (1.0 - smoothstep(vignetteIn.w, vignetteIn.w + max(soft.y, 1e-4), toVignette));
   col.a *= focusAlpha${growth ? ' * grown.z' : ''};
-  col.a *= (1.0 - submerged(a.xyz, waterAlongA, waterAboveA, waterAcrossA)) * (1.0 - submerged(a.xyz, waterAlongB, waterAboveB, waterAcrossB));
+${moving ? '  col.a *= (1.0 - submerged(a.xyz, waterAlongA, waterAboveA, waterAcrossA)) * (1.0 - submerged(a.xyz, waterAlongB, waterAboveB, waterAcrossB));' : ''}
   if (soft.w > 0.0) { col.a *= smoothstep(soft.z, soft.z + soft.w, length(vp) + (jitter - 0.5) * soft.w); }
   if (col.a < ALPHA_CUT) { return culled; }
   let c0 = unpack2x16float(b.x);
@@ -171,10 +178,10 @@ ${sway ? `  if (swayLook.x > 0.0) { center += sway(a.xyz, unpack4x8unorm(bitcast
   let c2 = unpack2x16float(b.z);
   let scale = bitcast<f32>(b.w) * grow * grow * driftSize * driftSize * gatherSize * gatherSize;
   var S = mat3x3f(c0.x, c0.y, c1.x, c0.y, c1.y, c2.x, c1.x, c2.x, c2.y);
-  if (gatherProgress.z != 0.0 && pulled.w > 0.0) {
+${moving ? `  if (gatherProgress.z != 0.0 && pulled.w > 0.0) {
     let R = mat3x3f(gatherTurn(vec3f(1.0, 0.0, 0.0), gatherProgress, pulled.w), gatherTurn(vec3f(0.0, 1.0, 0.0), gatherProgress, pulled.w), gatherTurn(vec3f(0.0, 0.0, 1.0), gatherProgress, pulled.w));
     S = R * S * transpose(R);
-  }
+  }` : ''}
 ${growth ? `  if (growWhen.y > 0.0) {
     let across = grown.y;
     let upward = min(grown.x, 1.25) * grown.y;
@@ -221,14 +228,14 @@ ${growth ? `  if (growWhen.y > 0.0) {
   let off = corner.x * e1 * ax + corner.y * e2 * vec2f(-ax.y, ax.x);
 ${growth ? `  if (wetWater.z > 0.0) { col = vec4f(col.rgb * mix(vec3f(1.0), vec3f(0.58, 0.6, 0.64), wetting(a.xyz, wetAlong, wetAcross, wetWater) * select(1.0, grown.w, growWhen.y > 0.0)), col.a); }` : ''}
   let linear = select(pow((col.rgb + 0.055) / 1.055, vec3f(2.4)), col.rgb / 12.92, col.rgb <= vec3f(0.04045)) * grade.rgb * grade.w;
-  let dusty = focusDust.rgb * (0.7 + 0.6 * sqrt(dot(linear, vec3f(0.2126, 0.7152, 0.0722))));
   let fogged = select(0.0, clamp((length(vp) - fogRange.x) / max(fogRange.y - fogRange.x, 1e-4), 0.0, 1.0), fogColor.w > 0.5);
-  let dustiness = max((1.0 - inFocus) * focusOutside.x, drifting);
-  let shown = mix(mix(linear, dusty, dustiness), fogColor.rgb, fogged);
+${focus ? `  let dusty = focusDust.rgb * (0.7 + 0.6 * sqrt(dot(linear, vec3f(0.2126, 0.7152, 0.0722))));
+  let lit = mix(linear, dusty, max((1.0 - inFocus) * focusOutside.x, drifting));` : '  let lit = linear;'}
+  let shown = mix(lit, fogColor.rgb, fogged);
   let pos = vec4f(clip.xy + off * pxToClip, clamp(clip.z, 0.0, clip.w), clip.w);
   return mat4x4f(pos, vec4f(corner * r, ${brush ? 'jitter, flags.y * smoothstep(3.0, 9.0, r * sqrt(l1))' : '0.0, 0.0'}), vec4f(shown, col.a), vec4f(0.0));
 }`,
-        [gatherFn, gatherTurnFn, submergedFn, ...(growth ? [growthFn, wettingFn] : []), ...(sway ? [swayFn] : [])],
+        [...(moving ? [gatherFn, gatherTurnFn, submergedFn] : []), ...(growth ? [growthFn, wettingFn] : []), ...(sway ? [swayFn] : [])],
     );
 
 const splatFragment = (maxR2, alphaCut, brush) =>
@@ -416,13 +423,15 @@ class SplatPool {
     }
 
     #materialFor(shown) {
-        const has = { growth: false, sway: false, brush: false };
-        for (const { growth, wetting, sway, brush } of shown) {
+        const has = { growth: false, sway: false, brush: false, focus: false, moving: false };
+        for (const { growth, wetting, sway, brush, disperse, focus, gather, materialize, waterlines } of shown) {
             has.growth ||= !!(growth || wetting);
             has.sway ||= !!sway;
             has.brush ||= brush > 0;
+            has.focus ||= !!focus && (focus.amount ?? 1) > 0;
+            has.moving ||= !!(disperse || materialize || waterlines?.size || (gather && gather.progress > 0));
         }
-        const key = `${has.growth}${has.sway}${has.brush}`;
+        const key = `${has.growth}${has.sway}${has.brush}${has.focus}${has.moving}`;
         if (!this.#materials.has(key)) this.#materials.set(key, this.#makeMaterial(has));
         return this.#materials.get(key);
     }
@@ -463,9 +472,8 @@ class SplatPool {
                 proj: cameraProjectionMatrix,
                 viewport: this.#viewport,
                 params: vec4(this.#params, 0),
-                focus: matrix('focus'),
-                ...Object.fromEntries(VECTOR_ROWS.map((name) => [name, row(name)])),
-                ...Object.fromEntries([...(has.growth ? GROWTH_ROWS : []), ...(has.sway ? SWAY_ROWS : [])].map((name) => [name, row(name)])),
+                ...(has.focus ? { focus: matrix('focus') } : {}),
+                ...Object.fromEntries(vectorRows(has).map((name) => [name, row(name)])),
             });
             const material = new NodeMaterial();
             material.vertexNode = packed.element(0);
@@ -508,7 +516,9 @@ class SplatPool {
 
     #viewpoint(camera) {
         const three = this.three;
-        const cameras = three.xr.isPresenting ? three.xr.getCamera().cameras : [camera];
+        const eyes = three.xr.isPresenting ? three.xr.getCamera().cameras : [];
+        const inHeadset = eyes.length > 0;
+        const cameras = inHeadset ? eyes : [camera];
         const views = this.#views;
         views.length = cameras.length;
         const eye = [0, 0, 0];
@@ -521,7 +531,7 @@ class SplatPool {
             for (let axis = 0; axis < 3; axis++) eye[axis] += this.#eyeWorld[12 + axis] / cameras.length;
         }
         const view = views[0].view;
-        return { views, eye, forward: [-view[2], -view[6], -view[10]], near: three.xr.isPresenting ? three.xr.getCamera().near : camera.near, size: three.xr.isPresenting ? this.#size.set(cameras[0].viewport.z, cameras[0].viewport.w) : three.getDrawingBufferSize(this.#size) };
+        return { views, eye, forward: [-view[2], -view[6], -view[10]], near: inHeadset ? three.xr.getCamera().near : camera.near, size: inHeadset ? this.#size.set(cameras[0].viewport.z, cameras[0].viewport.w) : three.getDrawingBufferSize(this.#size) };
     }
 
     #takeDecodes() {

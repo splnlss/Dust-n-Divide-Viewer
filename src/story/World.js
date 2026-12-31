@@ -4,6 +4,7 @@ import { createNode } from './nodes.js';
 import { CameraMove, FadeCut, FlipMove, FlightPath, OrbitMove, readCurveV1 } from '../transitions/moves.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 import { windSpeed } from './gusts.js';
+import { acrossView, turnWindToward } from '../three/videoGhost.js';
 import { labelSprite } from './labels.js';
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -36,6 +37,7 @@ const ISLAND_GROW_S = 1.5;
 const LOAD_RETRY_MS = 3000;
 const NO_TRANSFORMS = Object.freeze([]);
 const WIND_CHANGE_S = 3;
+const WIND_SETTLED_RAD = 0.02;
 const GUSTS_HZ = 0.15;
 
 const windAt = ({ direction = [1, 0, 0], minMps = 0, maxMps = minMps, gustsHz = GUSTS_HZ } = {}) => ({ direction: new Vector3().fromArray(direction).normalize(), minMps, maxMps, gustsHz });
@@ -87,6 +89,7 @@ export class World extends Group {
     #space = 0;
     #spaceTarget = 0;
     #spaceLook = {};
+    #windTurn = null;
     #wind = { from: windAt(), to: windAt(), now: windAt(), phase: 0, speedMps: 0, elapsedS: 0, durationS: 0 };
 
     constructor({ renderer, story, scene, camera, audioListener, xr = () => renderer.xr.isPresenting, visitor = null, trackTransforms = false, onStoryPoint, onPassageOpen, onNavigate = () => {}, options = {}, assetUrl = defaultAssetUrl }) {
@@ -588,6 +591,17 @@ export class World extends Group {
         return this.#wind.speedMps;
     }
 
+    #turnWind(direction, dtS) {
+        const ghost = [...this.#nodes.values()].find((node) => node.turnsWind && this.#shown(node));
+        const wanted = ghost && acrossView(this.#visitor().origin, new Vector3().setFromMatrixPosition(ghost.object.matrixWorld));
+        if (!wanted && !this.#windTurn) return direction.clone();
+        this.#windTurn ??= { direction: direction.clone().setY(0).normalize(), radPerS: 0 };
+        const offRad = turnWindToward(this.#windTurn, wanted ?? direction, dtS);
+        const turned = this.#windTurn.direction.clone();
+        if (!wanted && offRad < WIND_SETTLED_RAD) this.#windTurn = null;
+        return turned;
+    }
+
     #stepWind(dtS) {
         const { from, to, now } = this.#wind;
         const wind = this.#wind;
@@ -598,7 +612,7 @@ export class World extends Group {
         for (const key of ['minMps', 'maxMps', 'gustsHz']) now[key] = from[key] + (to[key] - from[key]) * eased;
         wind.phase += dtS * now.gustsHz;
         wind.speedMps = windSpeed(now, wind.phase);
-        this.#ctx.windMps = now.direction.clone().multiplyScalar(wind.speedMps).toArray();
+        this.#ctx.windMps = this.#turnWind(now.direction, dtS).multiplyScalar(wind.speedMps).toArray();
     }
 
     get dioramaShare() {

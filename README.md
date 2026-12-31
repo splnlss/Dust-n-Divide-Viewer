@@ -229,6 +229,11 @@ than `tearM` (0.08) or fall outside the matte are dropped. The node's origin is 
 its `placeholder` text. Either way it is hidden in diorama mode. With `audio` it plays that sound from the node, kept
 within 0.15 s of the video; it fires `ended` when a video that doesn't loop finishes, and `resume` plays it again only if
 it was playing when last stopped. `squash` (0.35) scales its depth about the pack's pivot (1 keeps the measured depth).
+`ghost` (true, or an object that overrides `GHOST_DEFAULTS` in `src/three/videoGhost.js`) shows the filmed people as a see-through mirage (`opacity`, faces `faceOpacity`, up to `solidOpacity`) with fine dust
+drifting through them (`bodyDust`, thicker in the legs with `legsDust` and in the feet with `feetDust`, where they fade out below `feetTopM` into low `feetClouds`),
+turning to `dustColor` (`edgeDust`) and fading out over the last `edgePx` of the downwind outline, and crumbling from `legsTopM` down to `floorM`. Long `wisps` and short `grains` of `dustColor` blow off for `travelM`, hidden over the people and faded in away from their outline, and sink to
+the ground. It is drawn after the splats, so it fades out between the two distances of `seenWithinM` instead of showing through walls. While a ghost plays, the scene wind turns to blow from right to
+left as seen from the visitor's place, for the scans' loose dust too.
 A `PointSequence` plays baked figures (animals, people) as splats, sorted with the scan they stand in
 (`src/three/PointFigures.js`). Each figure is a point sequence from the dust-divide repo: a `.json` header beside a `.bin`
 of positions per frame and one colour per point. `loops` lists sequences already placed in the world, all playing in

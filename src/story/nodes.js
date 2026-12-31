@@ -45,6 +45,7 @@ import { makeUnlit } from '../three/unlit.js';
 import { growthGone } from '../three/growth.js';
 import { FlightPath } from '../transitions/moves.js';
 import { BoxParticles } from '../transitions/BoxParticles.js';
+import { tileLargeMeshes } from '../three/tiledMesh.js';
 import { LineReveal } from '../transitions/LineReveal.js';
 import { ScreenFade } from '../transitions/ScreenFade.js';
 import { makeWater } from '../three/waterSurface.js';
@@ -765,7 +766,7 @@ class VideoNode extends NodeBase {
 
     async load() {
         if (!this.props.src) return;
-        const relief = await VideoRelief.load(this.ctx.assetUrl(this.props.src), { squash: this.props.squash, tearM: this.props.tearM, loop: this.props.loop ?? true });
+        const relief = await VideoRelief.load(this.ctx.assetUrl(this.props.src), { squash: this.props.squash, tearM: this.props.tearM, loop: this.props.loop ?? true, ghost: this.props.ghost });
         if (this.disposed) return relief.dispose();
         this.relief = relief;
         this.screen.add(relief);
@@ -775,6 +776,10 @@ class VideoNode extends NodeBase {
             this.ctx.emit(this.def.id, 'ended');
         });
         if (this.#playing) this.play();
+    }
+
+    get turnsWind() {
+        return !!this.props.ghost && this.mediaPlaying;
     }
 
     get mediaPlaying() {
@@ -805,6 +810,7 @@ class VideoNode extends NodeBase {
 
     render() {
         this.screen.visible = !(this.ctx.dioramaShare > 0);
+        this.relief?.blow(this.ctx.windMps);
         const sound = this.#soundElement;
         if (!sound || !this.#playing || !this.relief) return;
         if (Math.abs(sound.currentTime - this.relief.video.currentTime) > SOUND_DRIFT_S) sound.currentTime = this.relief.video.currentTime;
@@ -1349,7 +1355,10 @@ class ModelNode extends NodeBase {
             this.#mirrors = new Mirrors(this.model, { ...this.props.mirrors, src: this.ctx.assetUrl(this.props.mirrors.src) });
             if (this.#mirrorsPlaying) this.#runMirrors();
         }
-        if (this.props.backdrop) pushBehind(this.model);
+        if (this.props.backdrop) {
+            pushBehind(this.model);
+            this.model = tileLargeMeshes(this.model);
+        }
         this.object.add(this.model);
     }
 
