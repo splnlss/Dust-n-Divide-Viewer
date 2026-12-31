@@ -5,6 +5,7 @@ import { AFTER_SPLATS, advanceGhost, ghostDust, ghostLook, ghostSurface, ghostUn
 
 const GRID = [256, 272];
 const DETAIL_RANGE_M = 0.04;
+const NEAREST_M = 0.001;
 const SCALE = new Vector3();
 const NEIGHBOURS = [-1, 0, 1].flatMap((x) => [-1, 0, 1].map((y) => [x, y]));
 const FACE_ZONE = [0.05, 0.3];
@@ -96,7 +97,7 @@ export class VideoRelief extends Mesh {
             faceAt: (at) => (faceZone ? smoothstep(...FACE_ZONE, vertexRaw(faceZone, at)) : float(0)),
             positionAt: (at) => placeAt(at, depthAt(at)),
             uvAt: (at) => {
-                const squashed = float(pivot.z).sub(at.z);
+                const squashed = max(float(pivot.z).sub(at.z), NEAREST_M);
                 const px = vec2(at.x.add(pivot.x), float(pivot.y).sub(at.y)).mul(camera.fx).div(squashed).add(vec2(camera.cx, camera.cy));
                 return px.div(colourSize);
             },

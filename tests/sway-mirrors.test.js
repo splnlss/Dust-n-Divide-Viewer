@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BoxGeometry, Group, Matrix4, Mesh, Vector4 } from 'three/webgpu';
-import { MIRROR_GLASS, mirrorViews } from '../src/three/mirrors.js';
+import { MIRROR_GLASS, hasMirrorGlass, mirrorViews } from '../src/three/mirrors.js';
 import { writeSway } from '../src/three/sway.js';
 
 const rows = () => Array.from({ length: 5 }, () => new Vector4());
@@ -59,4 +59,9 @@ test('each mirror looks back past the viewer and its glass fills one tile', () =
         for (const uv of uvs.flat()) assert.ok(uv >= 0 && uv <= 1);
         assert.ok(Math.max(...uvs.flat()) > 0.9);
     }
+});
+
+test('a model without mirror glass is recognised before mirrors are made for it', () => {
+    assert.equal(hasMirrorGlass(cab()), true);
+    assert.equal(hasMirrorGlass(new Group()), false);
 });

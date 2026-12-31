@@ -7,6 +7,8 @@ export const MIRROR_GLASS = { center: 'mirror_glass_center', sides: 'mirror_glas
 const SHARE_OF_TILE = 0.94;
 const AIMS = [new Vector3(0, -0.03, -1), new Vector3(-0.12, -0.05, -1), new Vector3(0.12, -0.05, -1)].map((aim) => aim.normalize());
 
+export const hasMirrorGlass = (model) => Object.values(MIRROR_GLASS).every((name) => model.getObjectByName(name)?.geometry);
+
 function glassParts(model) {
     model.updateMatrixWorld(true);
     const toModel = model.matrixWorld.clone().invert();

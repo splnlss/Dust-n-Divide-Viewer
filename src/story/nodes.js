@@ -40,7 +40,7 @@ import { VideoRelief } from '../three/VideoRelief.js';
 import { PointFigures } from '../three/PointFigures.js';
 import { Sprinklers } from '../three/Sprinklers.js';
 import { FieldGround } from '../three/fieldGround.js';
-import { Mirrors } from '../three/mirrors.js';
+import { Mirrors, hasMirrorGlass } from '../three/mirrors.js';
 import { makeUnlit } from '../three/unlit.js';
 import { growthGone } from '../three/growth.js';
 import { FlightPath } from '../transitions/moves.js';
@@ -1351,7 +1351,8 @@ class ModelNode extends NodeBase {
         if (this.props.look === 'dark') darken(this.model);
         if (this.props.look === 'black') blacken(this.model);
         if (this.props.look === 'unlit') makeUnlit(this.model, this.props);
-        if (this.props.mirrors) {
+        if (this.props.mirrors && !hasMirrorGlass(this.model)) this.ctx.warnOnce(`${this.def.id} has no mirror glass to show its mirrors on`);
+        else if (this.props.mirrors) {
             this.#mirrors = new Mirrors(this.model, { ...this.props.mirrors, src: this.ctx.assetUrl(this.props.mirrors.src) });
             if (this.#mirrorsPlaying) this.#runMirrors();
         }
