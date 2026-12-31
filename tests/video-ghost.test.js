@@ -7,7 +7,7 @@ import { GHOST_DEFAULTS, acrossView, advanceGhost, ghostLook, ghostUniforms, pol
 test('a video is only a ghost when asked, and settings override the defaults', () => {
     assert.equal(ghostLook(undefined), null);
     assert.deepEqual(ghostLook(true), GHOST_DEFAULTS);
-    assert.deepEqual(ghostLook({ wisps: 0 }), { ...GHOST_DEFAULTS, wisps: 0 });
+    assert.deepEqual(ghostLook({ grains: 0 }), { ...GHOST_DEFAULTS, grains: 0 });
 });
 
 test('the wind blows level from the right to the left of whoever looks at the video', () => {

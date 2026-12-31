@@ -3,19 +3,18 @@ import { clamp, cos, cross, dot, float, fract, hash, instanceIndex, max, mix, no
 import { cheapNoise } from './noiseTexture.js';
 
 export const GHOST_DEFAULTS = {
-    opacity: 0.8,
-    faceOpacity: 0.9,
-    solidOpacity: 0.95,
+    opacity: 1,
     dustColor: '#cdb596',
     legsTopM: -0.95,
     floorM: -1.785,
     legTrace: 0.22,
     edgePx: 48,
     edgeDust: 0.85,
+    softEdgePx: 26,
     grains: 9000,
     grainM: 0.0026,
     grainOpacity: 0.9,
-    bodyDust: 0.3,
+    bodyDust: 0.12,
     legsDust: 1.25,
     feetDust: 1.4,
     feetTopM: -1.2,
@@ -23,11 +22,13 @@ export const GHOST_DEFAULTS = {
     feetClouds: 700,
     feetCloudM: 0.12,
     feetCloudOpacity: 0.7,
-    wisps: 900,
-    wispM: 0.05,
-    wispOpacity: 0.75,
-    travelM: 1.5,
-    fallM: 0.45,
+    fallingGrains: 20000,
+    fallingGrainM: 0.004,
+    fallingOpacity: 0.95,
+    fallingLifeS: 2.6,
+    fallingDriftM: 0.12,
+    travelM: 0.5,
+    fallM: 1.3,
     lifeS: 5.7,
     seenWithinM: [6, 10],
 };
@@ -36,8 +37,9 @@ export const AFTER_SPLATS = 0.5;
 const LEE_STEP_PX = 45;
 const LEE_STEPS = 9;
 const LEGS_SHARE = 0.8;
-const WISP_SIDES = 6;
+const CLOUD_SIDES = 6;
 const GRAIN_SIDES = 3;
+const IN_FRONT_M = 0.02;
 
 export function polygonAroundUnitCircle(sides) {
     const corner = (k) => [Math.cos((2 * Math.PI * k) / sides), Math.sin((2 * Math.PI * k) / sides), 0].map((v) => v / Math.cos(Math.PI / sides));
@@ -100,8 +102,10 @@ export function ghostSurface(look, live, surface, uv, place, vertexUv) {
     const bare = float(1).sub(varying(coverToward(live, surface, vertexUv, look.edgePx))).mul(float(1).sub(face.mul(0.6)));
     const edge = clamp(bare.add(bare.mul(grain.mul(0.7).add(clumps.mul(0.35)))), 0, 1).toVar();
     const loss = legs.mul(0.6).mul(float(1).sub(face));
+    const softEdge = mix(smoothstep(0, 0.85, varying(coverToward(live, surface, vertexUv, -look.softEdgePx))), 1, face.mul(0.8));
+    const fade = float(1).sub(smoothstep(look.legsTopM, look.floorM + 0.12, place.y.sub(clumps.mul(0.12))));
     const trace = float(look.legTrace).mul(float(1).sub(smoothstep(0.75, 1.1, legs))).mul(clumps.mul(0.5).add(0.7));
-    const kept = max(smoothstep(loss.sub(0.2), loss.add(0.14), matter), trace).mul(float(1).sub(smoothstep(0.3, 0.85, edge))).mul(float(1).sub(smoothstep(0.45, 1, feet.add(clumps.mul(0.3)))));
+    const kept = max(smoothstep(loss.sub(0.2), loss.add(0.14), matter), trace).mul(float(1).sub(smoothstep(0.3, 0.85, edge))).mul(fade).mul(softEdge);
     const motes = clamp(clumps.mul(0.7).add(grain.mul(0.4)).add(0.5), 0, 1).toVar();
     const dustiness = mix(mix(look.bodyDust, look.legsDust, legs), look.feetDust, feet).mul(float(1).sub(face.mul(0.7)));
     const dusting = clamp(dustiness.mul(mix(motes.mul(1.1), motes.mul(0.4).add(0.8), feet)), 0, 1);
@@ -109,15 +113,15 @@ export function ghostSurface(look, live, surface, uv, place, vertexUv) {
     const glint = motes.sub(0.5).mul(2 * look.dustLight).mul(float(1).sub(face.mul(0.6))).add(1);
     return {
         color: color.mul(glint),
-        opacity: mix(mix(look.opacity, look.faceOpacity, face), look.solidOpacity, smoothstep(0.4, 1, motes)).mul(kept).mul(surface.opacity),
+        opacity: kept.mul(look.opacity).mul(surface.opacity),
     };
 }
 
 export function ghostDust(look, live, surface) {
     return [
-        look.feetClouds > 0 && dustLayer(look, live, surface, { count: look.feetClouds, sizeM: look.feetCloudM, stretch: 2, opacity: look.feetCloudOpacity, stream: 60, wisp: true, atFeet: true }),
-        look.wisps > 0 && dustLayer(look, live, surface, { count: look.wisps, sizeM: look.wispM, stretch: 4.5, opacity: look.wispOpacity, stream: 40, wisp: true }),
-        look.grains > 0 && dustLayer(look, live, surface, { count: look.grains, sizeM: look.grainM, stretch: 3.5, opacity: look.grainOpacity, stream: 20, wisp: false }),
+        look.feetClouds > 0 && dustLayer(look, live, surface, { count: look.feetClouds, sizeM: look.feetCloudM, stretch: 1.3, opacity: look.feetCloudOpacity, stream: 60, cloud: true, atFeet: true }),
+        look.grains > 0 && dustLayer(look, live, surface, { count: look.grains, sizeM: look.grainM, stretch: 1, opacity: look.grainOpacity, stream: 20, cloud: false }),
+        look.fallingGrains > 0 && dustLayer(look, live, surface, { count: look.fallingGrains, sizeM: look.fallingGrainM, stretch: 1, opacity: look.fallingOpacity, stream: 100, cloud: false, falling: true }),
     ].filter(Boolean);
 }
 
@@ -133,24 +137,32 @@ function leeEdge(live, surface, start) {
     return edge;
 }
 
-function dustLayer(look, live, surface, { count, sizeM, stretch, opacity, stream, wisp, atFeet = false }) {
+function dustLayer(look, live, surface, { count, sizeM, stretch, opacity, stream, cloud, atFeet = false, falling = false }) {
     const random = (i) => hash(instanceIndex.add((stream + i) * 1_000_003));
-    const start = vec2(random(1), atFeet ? surface.uvAt(vec3(0, look.floorM, 0)).y.sub(random(2).mul(random(2)).mul(0.24)) : random(2)).toVar();
+    const rowAt = (heightM) => surface.uvAt(vec3(0, heightM, 0)).y;
+    const startRow = falling ? mix(rowAt(look.legsTopM), rowAt(look.floorM), random(2)) : atFeet ? rowAt(look.floorM).sub(random(2).mul(random(2)).mul(0.24)) : random(2);
+    const start = vec2(random(1), startRow).toVar();
     const startLow = smoothstep(look.legsTopM + 0.35, look.floorM + 0.2, surface.positionAt(start).y);
-    const uv = atFeet ? start : random(3).lessThan(startLow.mul(LEGS_SHARE)).select(start, leeEdge(live, surface, start)).toVar();
+    const uv = atFeet || falling ? start : random(3).lessThan(startLow.mul(LEGS_SHARE)).select(start, leeEdge(live, surface, start)).toVar();
     const home = surface.positionAt(uv).toVar();
-    const low = smoothstep(look.legsTopM + 0.35, look.floorM + 0.2, home.y);
     const shown = smoothstep(0.5, 0.8, surface.alphaAt(start)).mul(float(1).sub(surface.faceAt(uv)));
-    const age = fract(live.timeS.div(random(4).mul(0.8).add(0.6).mul(look.lifeS)).add(random(5))).toVar();
+    const age = fract(live.timeS.div(random(4).mul(0.8).add(0.6).mul(falling ? look.fallingLifeS : look.lifeS)).add(random(5))).toVar();
     const reach = pow(age, 1.6).mul(atFeet ? look.travelM * 0.35 : look.travelM).mul(random(6).mul(0.9).add(0.45));
     const at = home.mul(3.1).add(random(7).mul(4)).add(vec3(0, live.timeS.mul(0.5), 0));
     const swirl = vec3(sin(at.y).add(cos(at.z.mul(1.3))).mul(0.4), sin(at.x.mul(1.1)).add(cos(at.y.mul(0.9).add(age.mul(5)))), sin(at.x.mul(1.2)).add(cos(at.y.mul(0.8))));
-    const carried = home.add(live.wind.mul(reach)).add(swirl.mul(age).mul(0.09)).sub(vec3(0, age.mul(age).mul(look.fallM).mul(low.mul(0.7).add(0.3)), 0));
-    const center = vec3(carried.x, max(carried.y, float(look.floorM + (wisp ? sizeM * 0.5 : 0.01)).add(random(8).mul(0.05))), carried.z).toVar();
+    const fallen = home
+        .add(live.wind.mul(pow(age, 1.5).mul(look.fallingDriftM).mul(random(6).add(0.4))))
+        .add(swirl.mul(age).mul(0.03))
+        .add(normalize(live.eye.sub(home)).mul(IN_FRONT_M))
+        .sub(vec3(0, pow(age, 1.7).mul(home.y.sub(look.floorM)).mul(random(11).mul(0.4).add(0.9)), 0));
+    const blown = home.add(live.wind.mul(reach)).add(swirl.mul(age).mul(0.09)).sub(vec3(0, age.mul(age).mul(look.fallM).mul(random(11).mul(0.6).add(0.7)), 0));
+    const carried = falling ? fallen : blown;
+    const center = vec3(carried.x, max(carried.y, float(look.floorM + (cloud ? sizeM * 0.5 : 0.01)).add(random(8).mul(0.05))), carried.z).toVar();
     const toEye = normalize(live.eye.sub(center));
-    const along = normalize(live.wind.sub(toEye.mul(dot(live.wind, toEye))).add(vec3(1e-4, 0, 0)));
+    const heading = falling ? live.wind.mul(0.25).sub(vec3(0, 1, 0)) : live.wind;
+    const along = normalize(heading.sub(toEye.mul(dot(heading, toEye))).add(vec3(1e-4, 0, 0)));
     const across = cross(toEye, along);
-    const halfM = float(sizeM).mul(random(9).mul(1.1).add(0.5)).mul(wisp ? age.mul(1.6).add(0.5) : float(1).sub(age.mul(0.35)));
+    const halfM = float(sizeM).mul(random(9).mul(1.1).add(0.5)).mul(cloud ? age.mul(1.6).add(0.5) : float(1).sub(age.mul(0.35)));
     const corner = positionGeometry.xy;
     const size = shown.greaterThan(0.01).select(halfM, 0);
 
@@ -164,16 +176,16 @@ function dustLayer(look, live, surface, { count, sizeM, stretch, opacity, stream
     const q = varying(corner);
     const seed = varying(random(10));
     const soft = float(1).sub(smoothstep(0.1, 1, q.length()));
-    const strands = wisp ? smoothstep(-0.15, 0.75, cheapNoise(vec3(q.x.mul(2.2).sub(live.timeS.mul(0.5)), q.y.mul(6).add(q.x.mul(0.8)), seed.mul(61)))) : float(1);
-    const life = smoothstep(0, 0.12, age).mul(float(1).sub(smoothstep(0.45, 1, age)));
-    material.colorNode = varying(dusted(look, live, surface.colorAt(uv), clamp(age.mul(1.4).add(wisp ? 0.6 : 0.5), 0, 1)));
-    material.opacityNode = soft.mul(strands).mul(atFeet ? overFeet : max(offBody, overFeet.mul(0.85))).mul(varying(life.mul(shown))).mul(opacity).mul(surface.opacity);
+    const puffs = cloud ? smoothstep(-0.15, 0.75, cheapNoise(vec3(q.x.mul(2.2).sub(live.timeS.mul(0.3)), q.y.mul(2.2), seed.mul(61)))) : float(1);
+    const life = smoothstep(0, 0.12, age).mul(float(1).sub(smoothstep(falling ? 0.75 : 0.45, 1, age)));
+    material.colorNode = varying(dusted(look, live, surface.colorAt(uv), clamp(age.mul(1.4).add(cloud ? 0.6 : 0.5), 0, 1)));
+    material.opacityNode = soft.mul(puffs).mul(falling ? 1 : atFeet ? overFeet : max(offBody, overFeet.mul(0.85))).mul(varying(life.mul(shown))).mul(opacity).mul(surface.opacity);
     const geometry = new InstancedBufferGeometry();
-    geometry.setAttribute('position', new BufferAttribute(polygonAroundUnitCircle(wisp ? WISP_SIDES : GRAIN_SIDES), 3));
+    geometry.setAttribute('position', new BufferAttribute(polygonAroundUnitCircle(cloud ? CLOUD_SIDES : GRAIN_SIDES), 3));
     geometry.instanceCount = count;
     geometry.boundingSphere = new Sphere(new Vector3(), 50);
     const mesh = new Mesh(geometry, material);
     mesh.frustumCulled = false;
-    mesh.renderOrder = AFTER_SPLATS + (wisp ? 0.1 : 0.2);
+    mesh.renderOrder = AFTER_SPLATS + (cloud ? 0.1 : 0.2);
     return mesh;
 }

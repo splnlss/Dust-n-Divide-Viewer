@@ -40,6 +40,7 @@ import { VideoRelief } from '../three/VideoRelief.js';
 import { PointFigures } from '../three/PointFigures.js';
 import { Sprinklers } from '../three/Sprinklers.js';
 import { FieldGround } from '../three/fieldGround.js';
+import { FocusZone } from '../three/focusZone.js';
 import { Mirrors, hasMirrorGlass } from '../three/mirrors.js';
 import { makeUnlit } from '../three/unlit.js';
 import { growthGone } from '../three/growth.js';
@@ -547,6 +548,8 @@ class EffectNode extends NodeBase {
             } else if (effect === 'focus' && splats) {
                 const amount = (u.amount ?? 1) * (1 - (this.ctx.dioramaShare ?? 0));
                 splats.focus = amount > 0 ? { matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, driftShare: u.driftShare, driftOpacity: u.driftOpacity, outsideDust: u.outsideDust, everywhere: u.everywhere, windMps: withSceneWind(u.windMps ?? [0, 0, 0], this.ctx), amount } : null;
+            } else if (effect === 'focus' && target?.setFocus) {
+                target.setFocus({ matrix: this.object.matrixWorld, feather: u.feather, outsideOpacity: u.outsideOpacity, outsideDust: u.outsideDust, everywhere: u.everywhere, amount: (u.amount ?? 1) * (1 - (this.ctx.dioramaShare ?? 0)) });
             } else if (effect === 'nearfade' && splats) {
                 const fadeM = (u.fadeM ?? 0) * scale;
                 splats.nearFade = fadeM > 0 && !(this.ctx.dioramaShare > 0) ? { clearM: (u.clearM ?? 0) * scale, fadeM } : null;
@@ -1320,6 +1323,8 @@ class ModelNode extends NodeBase {
     unfolded = 1;
     #solid = new Map();
     #drawnUnfolded = 1;
+    #drawnFading = false;
+    #focusZone = null;
     #field = null;
     #mirrors = null;
     #mirrorsPlaying = false;
@@ -1360,7 +1365,22 @@ class ModelNode extends NodeBase {
             pushBehind(this.model);
             this.model = tileLargeMeshes(this.model);
         }
+        this.#focusModel();
         this.object.add(this.model);
+    }
+
+    setFocus(focus) {
+        const isNew = !this.#focusZone;
+        this.#focusZone ??= new FocusZone();
+        this.#focusZone.set(focus);
+        if (isNew) this.#focusModel();
+    }
+
+    #focusModel() {
+        if (!this.#focusZone || !this.model) return;
+        const materials = new Set();
+        this.model.traverse((part) => [part.material ?? []].flat().forEach((material) => materials.add(material)));
+        for (const material of materials) this.#focusZone.applyTo(material);
     }
 
     #runMirrors() {
@@ -1405,15 +1425,17 @@ class ModelNode extends NodeBase {
         this.#mirrors?.update();
         if (this.#field) this.#field.update({ wetting: nodeById(this.props.field.water)?.sprinklers?.wetting, growth: Math.min(Math.max(growthAmount(this.props.field, null, nodeById), 0), 1) });
         this.model.visible = this.unfolded > 0 && (this.unfolded < 1 || !(this.ctx.dioramaShare > 0));
-        if (this.unfolded === this.#drawnUnfolded) return;
+        const fading = this.unfolded < 1 || !!this.#focusZone?.fades;
+        if (this.unfolded === this.#drawnUnfolded && fading === this.#drawnFading) return;
         this.#drawnUnfolded = this.unfolded;
+        this.#drawnFading = fading;
         this.model.traverse((part) => {
             for (const material of [part.material ?? []].flat()) {
                 if (!this.#solid.has(material)) this.#solid.set(material, { transparent: material.transparent, opacity: material.opacity });
                 const solid = this.#solid.get(material);
-                material.transparent = solid.transparent || this.unfolded < 1;
+                material.transparent = solid.transparent || fading;
                 material.opacity = solid.opacity * this.unfolded;
-                if (!solid.transparent) part.renderOrder = this.unfolded < 1 ? FADING_SOLID_ORDER : 0;
+                if (!solid.transparent) part.renderOrder = fading ? FADING_SOLID_ORDER : 0;
             }
         });
     }
